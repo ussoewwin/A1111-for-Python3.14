@@ -102,7 +102,7 @@ The following packages are installed automatically during initial setup (see `mo
 - **transformers**: >=5.6.2 (flattened CLIPTextModel compatibility; verified on 5.20.1)
 - **protobuf**: 7.34.1
 - **scipy**: 1.16.1 (PyPI, all platforms)
-- **numpy**: 2.5.4 (PyPI, all platforms; numba / facexlib compatible)
+- **numpy**: 2.5.5 (PyPI, all platforms; numba / facexlib compatible)
 - **Gradio**: 3.41.2 (HF wheel with METADATA pins removed)
 
 ## Installation
@@ -272,7 +272,7 @@ Pick the section for your OS and follow the steps in order.
 - **PyTorch default** (Windows / Linux CUDA): `torch==2.15.0+cu134` + `torchvision==0.29.2+cu134` via `TORCH_COMMAND` / `TORCH_INDEX_URL` (`https://download.pytorch.org/whl/cu134`). Same pin on first install for both platforms so Linux FA2 builds against the Windows FA2 stack.
 - **Requirements file**: Windows → `requirements_versions_py314_windows.txt`; Linux / macOS → `requirements_versions_py314.txt`.
 - **Flash-Attention 2**: Windows HF prebuilt `flash_attn-2.8.4+cu134torch2.15.0cxx11abiTRUE` cp314, wheel variant selected from the GPU compute capability (blackwell / legacy) / Linux HF prebuilt `flash_attn-2.8.4+cu134torch2.15.0cxx11abitrue` (same blackwell / legacy split as Windows) / macOS skip.
-- **NumPy / SciPy**: all platforms install `numpy==2.5.4` and `scipy==1.16.1` from PyPI (no Windows-only wheel forced onto Linux). NumPy is pinned to 2.5.3 so numba/facexlib work on first install.
+- **NumPy / SciPy**: all platforms install `numpy==2.5.5` and `scipy==1.16.1` from PyPI (no Windows-only wheel forced onto Linux). NumPy is pinned to 2.5.5 so numba/facexlib work on first install.
 - **ONNX Runtime**: Windows / Linux first launch installs PyPI `onnxruntime-gpu` (InsightFace / ReActor / ADetailer). macOS uses `onnxruntime`.
 - **`clip.py` `pkg_resources` auto-fix**: `venv/Lib/...` on Windows; `venv/lib/pythonX.Y/...` on Linux / macOS (major / minor from the running interpreter).
 - **Python gate**: `check_python_version()` allows **3.14 only** (`webui.sh` default `python_cmd` is `python3.14`).
