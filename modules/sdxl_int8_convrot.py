@@ -543,6 +543,35 @@ def _layer_scale_is_broken(sc, qw):
     return bool(torch.isnan(s).any() or torch.isinf(s).any()) or bool((qw == 0).all())
 
 
+def _restore_float_module(mod, state_dict, name):
+    """Undo a runtime INT8 install when the new checkpoint keeps this layer float.
+
+    A1111 reuses the same model object when switching checkpoints. If the previous
+    checkpoint had this layer as runtime INT8 and the new one keeps it in float
+    (protected layer), leaving the int8 Parameter and forward shim in place makes
+    load_state_dict cast the new float weight to int8. Restore a plain float
+    Parameter and drop the shim so the normal float load path applies.
+    """
+    shape = tuple(mod.weight.shape)
+    dev = mod.weight.device
+    src = state_dict.get(name + ".weight") if state_dict is not None else None
+    if state_dict is not None and not isinstance(src, torch.Tensor) and ".transformer." in name:
+        # HSWQ SDXL packs store CLIP-L under the .text_model. namespace.
+        alt = name.replace(".transformer.", ".transformer.text_model.", 1)
+        src = state_dict.get(alt + ".weight")
+    dtype = src.dtype if isinstance(src, torch.Tensor) else torch.float16
+    mod.weight = torch.nn.Parameter(torch.zeros(shape, dtype=dtype, device=dev), requires_grad=False)
+    if "forward" in mod.__dict__:
+        del mod.__dict__["forward"]
+    for attr in ("_hswq_kind", "_hswq_gs", "_hswq_lora_state",
+                 "_hswq_base_weight_cpu", "_hswq_base_scale_cpu",
+                 "_hswq_ref_param", "weight_scale"):
+        try:
+            delattr(mod, attr)  # also clears _parameters when the attr was a Parameter
+        except AttributeError:
+            pass
+
+
 def install_runtime_int8_modules(model, state_dict) -> dict:
     """Swap the int8 payload into the existing Conv2d / Linear / Embedding modules.
 
@@ -556,9 +585,10 @@ def install_runtime_int8_modules(model, state_dict) -> dict:
     # None (int8 disabled) -> float; resolved lazily from the module's dtype.
     stats = {"conv2d": 0, "linear": 0, "embedding": 0, "mha": 0,
              "skipped": 0, "int8_bytes": 0}
+    installed = set()
 
     for prefix, conf in confs.items():
-        _, mod = _resolve_mod(name_to_mod, prefix)
+        resolved_name, mod = _resolve_mod(name_to_mod, prefix)
         if mod is None:
             stats["skipped"] += 1
             logger.warning("%s no module for %s", _LOG, prefix)
@@ -593,14 +623,17 @@ def install_runtime_int8_modules(model, state_dict) -> dict:
                 parent._hswq_mha_shimmed = True
             stats["mha"] += 1
             stats["int8_bytes"] += qw.numel()
+            installed.add(resolved_name)
         elif isinstance(mod, torch.nn.Conv2d) and type(mod) is torch.nn.Conv2d:
             _install_convrot(mod, qw, sc, gs, b)
             stats["conv2d"] += 1
             stats["int8_bytes"] += qw.numel()
+            installed.add(resolved_name)
         elif isinstance(mod, torch.nn.Linear) and type(mod) in (torch.nn.Linear,):
             _install_convrot_linear(mod, qw, sc, gs, b)
             stats["linear"] += 1
             stats["int8_bytes"] += qw.numel()
+            installed.add(resolved_name)
         elif isinstance(mod, torch.nn.Embedding):
             # token_embedding: its output is added to positional_embedding, so it
             # must match that parameter's dtype.
@@ -613,14 +646,33 @@ def install_runtime_int8_modules(model, state_dict) -> dict:
             _install_embedding(mod, qw, sc, gs, ref_param=ref)
             stats["embedding"] += 1
             stats["int8_bytes"] += qw.numel()
+            installed.add(resolved_name)
         elif isinstance(mod, torch.nn.Linear):
             # NonDynamicallyQuantizableLinear that is NOT under an MHA.
             _install_convrot_linear(mod, qw, sc, gs, b)
             stats["linear"] += 1
             stats["int8_bytes"] += qw.numel()
+            installed.add(resolved_name)
         else:
             stats["skipped"] += 1
             logger.warning("%s unsupported target %s (%s)", _LOG, prefix, type(mod).__name__)
+
+    restored = []
+    for name, mod in name_to_mod.items():
+        if getattr(mod, "_hswq_kind", None) is not None and name not in installed:
+            _restore_float_module(mod, state_dict, name)
+            restored.append(name)
+    for name, mod in name_to_mod.items():
+        if getattr(mod, "_hswq_mha_shimmed", False):
+            op = getattr(mod, "out_proj", None)
+            if op is None or getattr(op, "_hswq_kind", None) is None:
+                if "forward" in mod.__dict__:
+                    del mod.__dict__["forward"]
+                del mod.__dict__["_hswq_mha_shimmed"]
+    if restored:
+        stats["restored"] = len(restored)
+        print(f"{_LOG} Restored {len(restored)} layer(s) kept float by this checkpoint "
+              f"(were runtime INT8 in the previous checkpoint)")
 
     return stats
 
@@ -668,3 +720,31 @@ def build_runtime_int8(model, state_dict) -> dict:
         if moved:
             logger.info("%s re-keyed %d CLIP-L tensors to the A1111 namespace", _LOG, moved)
     return stats
+
+
+def restore_runtime_int8_modules(model) -> int:
+    """Restore runtime INT8 modules left by a previous checkpoint to float.
+
+    Called from sd_models.load_model_weights when the new checkpoint is not a
+    ConvRot INT8 pack (build_runtime_int8 is not called in that case), so a reused
+    model object would otherwise keep the stale int8 Parameter + forward shim.
+    Also undoes the parent MHA forward shim when its out_proj is no longer INT8.
+    Returns the number of restored modules.
+    """
+    name_to_mod = dict(model.named_modules())
+    restored = 0
+    for name, mod in name_to_mod.items():
+        if getattr(mod, "_hswq_kind", None) is not None:
+            _restore_float_module(mod, None, name)
+            restored += 1
+    for name, mod in name_to_mod.items():
+        if getattr(mod, "_hswq_mha_shimmed", False):
+            op = getattr(mod, "out_proj", None)
+            if op is None or getattr(op, "_hswq_kind", None) is None:
+                if "forward" in mod.__dict__:
+                    del mod.__dict__["forward"]
+                del mod.__dict__["_hswq_mha_shimmed"]
+    if restored:
+        print(f"{_LOG} Restored {restored} layer(s) to float "
+              f"(this checkpoint is not a ConvRot INT8 pack)")
+    return restored

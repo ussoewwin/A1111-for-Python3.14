@@ -451,6 +451,11 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
                   f"skipped={_statsxl.get('skipped', 0)} "
                   f"int8_weight_mb={_statsxl.get('int8_bytes', 0) / 1e6:.1f}")
             timer.record("SDXL ConvRot runtime INT8")
+        elif getattr(model, "is_sdxl", False):
+            # Reused model object switching from an INT8 pack to a non-INT8
+            # checkpoint: build_runtime_int8 does not run, so undo the stale
+            # runtime INT8 modules here (family-scoped).
+            _sdxlint8.restore_runtime_int8_modules(model)
     except Exception as _e:
         print(f"[SDXL ConvRot] WARNING: runtime INT8 hook failed: {_e}")
 
@@ -471,6 +476,11 @@ def load_model_weights(model, checkpoint_info: CheckpointInfo, state_dict, timer
                   f"skipped={_stats15.get('skipped', 0)} "
                   f"int8_weight_mb={_stats15.get('int8_bytes', 0) / 1e6:.1f}")
             timer.record("SD1.5 ConvRot runtime INT8")
+        elif getattr(model, "is_sd1", False):
+            # Reused model object switching from an INT8 pack to a non-INT8
+            # checkpoint: build_runtime_int8 does not run, so undo the stale
+            # runtime INT8 modules here (family-scoped).
+            _sd15int8.restore_runtime_int8_modules(model)
     except Exception as _e:
         print(f"[SD1.5 ConvRot] WARNING: runtime INT8 hook failed: {_e}")
 

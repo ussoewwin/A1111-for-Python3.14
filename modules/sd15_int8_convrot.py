@@ -436,11 +436,44 @@ def _install_convrot_linear(mod, qw, sc, gs, bias):
     mod.forward = types.MethodType(_linear_forward_shim, mod)
 
 
+def _restore_float_module(mod, state_dict, prefix):
+    """Undo a runtime INT8 install when the new checkpoint keeps this layer float.
+
+    A1111 reuses the same model object when switching checkpoints. If the previous
+    checkpoint had this layer as runtime INT8 and the new one keeps it in float
+    (protected layer), leaving the int8 Parameter and forward shim in place makes
+    load_state_dict cast the new float weight to int8. Restore a plain float
+    Parameter and drop the shim so the normal float load path applies.
+    """
+    shape = tuple(mod.weight.shape)
+    dev = mod.weight.device
+    src = state_dict.get(prefix + ".weight") if state_dict is not None else None
+    dtype = src.dtype if isinstance(src, torch.Tensor) else torch.float16
+    mod.weight = torch.nn.Parameter(torch.zeros(shape, dtype=dtype, device=dev), requires_grad=False)
+    if "forward" in mod.__dict__:
+        del mod.__dict__["forward"]
+    for attr in ("_hswq_kind", "_hswq_gs", "_hswq_lora_state",
+                 "_hswq_base_weight_cpu", "_hswq_base_scale_cpu", "weight_scale"):
+        if attr in mod.__dict__:
+            del mod.__dict__[attr]
+
+
 def install_runtime_int8_modules(model, state_dict) -> dict:
     """Swap the int8 payload into the existing Conv2d / Linear modules."""
     confs = _collect_layer_confs(state_dict)
     name_to_mod = dict(model.named_modules())
     stats = {"conv2d": 0, "linear": 0, "skipped": 0, "int8_bytes": 0}
+
+    restored = []
+    for name, mod in name_to_mod.items():
+        if getattr(mod, "_hswq_kind", None) is not None and name not in confs:
+            _restore_float_module(mod, state_dict, name)
+            restored.append(name)
+    if restored:
+        stats["restored"] = len(restored)
+        short = [n[len(_PREFIX):] if n.startswith(_PREFIX) else n for n in restored]
+        print(f"{_LOG} Restored {len(restored)} layer(s) kept float by this checkpoint "
+              f"(were runtime INT8 in the previous checkpoint): {', '.join(short)}")
 
     for prefix, conf in confs.items():
         mod = name_to_mod.get(prefix)
@@ -479,3 +512,22 @@ def build_runtime_int8(model, state_dict) -> dict:
                        ".input_scale", ".weight_scale_2", ".pre_quant_scale"):
             state_dict.pop(prefix + suffix, None)
     return stats
+
+
+def restore_runtime_int8_modules(model) -> int:
+    """Restore runtime INT8 modules left by a previous checkpoint to float.
+
+    Called from sd_models.load_model_weights when the new checkpoint is not a
+    ConvRot INT8 pack (build_runtime_int8 is not called in that case), so a reused
+    model object would otherwise keep the stale int8 Parameter + forward shim.
+    Returns the number of restored modules.
+    """
+    restored = 0
+    for name, mod in model.named_modules():
+        if getattr(mod, "_hswq_kind", None) is not None:
+            _restore_float_module(mod, None, name)
+            restored += 1
+    if restored:
+        print(f"{_LOG} Restored {restored} layer(s) to float "
+              f"(this checkpoint is not a ConvRot INT8 pack)")
+    return restored
