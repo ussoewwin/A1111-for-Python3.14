@@ -1,0 +1,8 @@
+README.md
+pyproject.toml
+distutils/__init__.py
+distutils/version.py
+distutils.egg-info/PKG-INFO
+distutils.egg-info/SOURCES.txt
+distutils.egg-info/dependency_links.txt
+distutils.egg-info/top_level.txt

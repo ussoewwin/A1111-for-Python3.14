@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: distutils
+Version: 3.14.0
+Summary: distutils for Python 3.14 compatibility
+License: Apache-2.0
+Requires-Python: >=3.14
+Description-Content-Type: text/markdown
+
+# distutils-3.14.0-py3-none-any
+
+Minimal `distutils.version.StrictVersion` stub for Python 3.14 (stdlib distutils removed since 3.12).
