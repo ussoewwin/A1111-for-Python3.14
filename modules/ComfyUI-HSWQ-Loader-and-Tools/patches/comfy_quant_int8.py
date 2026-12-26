@@ -542,7 +542,7 @@ def _probe_path_needs_hswq_int8_conv2d(path: str) -> bool:
     except Exception as e:
         logger.debug("[HSWQ INT8] SDXL/ZI Conv2d need probe failed for %s: %s", path, e)
         base = os.path.basename(path).lower()
-        if "krea" in base or "convrot" in base or "int8convrot" in base:
+        if "krea" in base or "convrot" in base or "covrot" in base or "int8convrot" in base:
             return False
         return True
 
@@ -586,9 +586,10 @@ def _probe_path_comfy_quant_convrot(path: str) -> bool:
     try:
         from safetensors import safe_open
     except ImportError:
-        return "convrot" in os.path.basename(path).lower()
+        base = os.path.basename(path).lower()
+        return "convrot" in base or "covrot" in base
     base = os.path.basename(path).lower()
-    name_hint = "convrot" in base or "int8convrot" in base
+    name_hint = "convrot" in base or "covrot" in base or "int8convrot" in base
     comfy_keys = []
     try:
         with safe_open(path, framework="pt", device="cpu") as f:
@@ -713,6 +714,54 @@ def _should_inject_int8_conv(quant_config) -> bool:
     # and can inflate VRAM vs stock.
     _ = quant_config
     return bool(getattr(_int8_quant_conv_tls, "active", False))
+
+
+def _patch_checkpoint_loader_simple_int8_scope() -> bool:
+    """Stock CheckpointLoaderSimple path (v0.40+): comfy.sd.load_checkpoint_guess_config
+    never opens the INT8 conv scope, so an SDXL INT8 pack loads its conv weights as
+    raw int8 values cast to fp16 (v0.44 stock MixedPrecisionOps has no Conv2d class
+    and no ConvRot handling) - the model then produces inf/NaN (black images).
+
+    Wrap load_checkpoint_guess_config: when the checkpoint is an SDXL/SD1.5-style
+    INT8 pack (block keys present), open _int8_quant_conv_scope() around the load
+    so mixed_precision_ops injects the HSWQ quantized Conv2d. Every other path
+    (Krea2, DiT, MOSS) is untouched - detection is scope-wide and any other
+    checkpoint that lacks the SDXL/SD1.5 block keys bypasses the wrapper logic.
+    """
+    try:
+        import comfy.sd as sd_module
+        import comfy.utils as utils_module
+    except ImportError:
+        return False
+    original = getattr(sd_module, "load_checkpoint_guess_config", None)
+    if original is None or getattr(original, "_hswq_int8_conv_scope_patched", False):
+        return True
+
+    def load_checkpoint_guess_config_scope(*args, **kwargs):
+        open_scope = False
+        try:
+            ckpt_paths = args[0] if args else None
+            if isinstance(ckpt_paths, (str, os.PathLike)):
+                path = os.fspath(ckpt_paths)
+            elif isinstance(ckpt_paths, (list, tuple)) and ckpt_paths:
+                path = os.fspath(ckpt_paths[0])
+            else:
+                path = None
+            if path is not None:
+                from safetensors import safe_open
+                with safe_open(path, framework="pt", device="cpu") as f:
+                    keys = list(f.keys())
+                open_scope = _keys_need_hswq_int8_conv2d(keys)
+        except Exception:
+            open_scope = False
+        if not open_scope:
+            return original(*args, **kwargs)
+        with _int8_quant_conv_scope():
+            return original(*args, **kwargs)
+
+    load_checkpoint_guess_config_scope._hswq_int8_conv_scope_patched = True
+    sd_module.load_checkpoint_guess_config = load_checkpoint_guess_config_scope
+    return True
 
 
 def _module_path_is_real_nunchaku_package(mod: str) -> bool:
@@ -1446,6 +1495,10 @@ def _bake_int8_patches_on_dynamic_patcher(patcher, device_to) -> int:
     # Absolute branch: Z Image / Krea parity packs use zimage_nvfp4 bake only.
     # Never apply the SDXL (3.3.0 nodes/sdxl_convrot_nvfp4) Dynamic bake to them.
     if _model_is_zimage_nvfp4_parity(getattr(patcher, "model", None)):
+        return 0
+    if getattr(patcher, "_hswq_krea2_int8_pack", False) or getattr(
+        getattr(patcher, "model", None), "_hswq_krea2_int8_pack", False
+    ):
         return 0
     if not getattr(patcher, "patches", None):
         return 0
@@ -2685,6 +2738,7 @@ def _patch_comfy_kitchen_rms_rope_fallback() -> bool:
                 try:
                     return orig_ja_forward(self, x, x_mask, freqs_cis, transformer_options=transformer_options)
                 except Exception as exc:
+                    import torch
                     logger.warning("[HSWQ] JointAttention forward fallback triggered (%s)", exc)
                     bsz, seqlen, _ = x.shape
                     xq, xk, xv = torch.split(
@@ -3333,6 +3387,14 @@ def apply_comfy_quant_int8_patches() -> bool:
     ok_controllora = _patch_controllora_int8_dequant()
     # Re-apply ops when patch version bumps (e.g. Conv2d inject gate change).
     ok_ops = _patch_ops_decode_and_conv()
+    # Stock CheckpointLoaderSimple path: open the INT8 conv scope around
+    # load_checkpoint_guess_config when the checkpoint is an SDXL/SD1.5 INT8 pack
+    # (v0.44 stock MixedPrecisionOps has no Conv2d, so without this the conv
+    # weights load as raw int8 lambda casts to fp16 -> inf/NaN black images).
+    try:
+        _patch_checkpoint_loader_simple_int8_scope()
+    except Exception as e:
+        logger.debug("[HSWQ INT8] checkpoint loader scope patch failed: %s", e)
     if _PATCHES_APPLIED:
         return True
     ok_utils = _patch_convert_old_quants()
@@ -3482,71 +3544,56 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwarg
         # Without this, comfy_parity stays on mixed_precision_ops / _load_quantized_module
         # from the previous Z Image run, arming _hswq_int8_convrot on Krea2 INT8 ConvRot
         # layers and installing forward_parity (online act rotate) on every Linear.
-        # Krea2 does not need or want Z Image parity - it uses stock MixedPrecision -
-        # but the leftover wrapper makes forward_parity fire Hadamard rotations every
-        # step, causing progressive slowdown (4s/step -> 16s -> 22s -> 26s across runs).
-        # UI toggle: hswq_bake ON = HSWQ path (HSWQ patches).
-        # OFF = stock ComfyUI path (DynamicVRAM / shared VRAM, no HSWQ patches).
-        _aimdo_dynamic = not bool(hswq_bake)
-        if _aimdo_dynamic:
-            # DynamicVRAM (comfy-aimdo): run the stock ComfyUI path exactly like
-            # upstream ComfyUI-MultiGPU. HSWQ parity/mp-stack/LoRA-bake are skipped
-            # (they fight the mmap/vbar representation; measured 2x slowdown).
-            logging.info(
-                "[HSWQ INT8] Krea2 ConvRot INT8: DynamicVRAM (comfy-aimdo) active -> "
-                "stock path (HSWQ parity/mp-stack/LoRA-bake skipped, upstream parity)"
+        try:
+            from ..nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4 import (
+                _clear_zimage_parity_contamination_for_sdxl,
             )
-        else:
-            try:
-                from ..nodes.sdxl_convrot_nvfp4.comfy_quant_nvfp4 import (
-                    _clear_zimage_parity_contamination_for_sdxl,
-                )
 
-                _clear_zimage_parity_contamination_for_sdxl()
-            except Exception as e:
-                logging.warning(
-                    "[HSWQ INT8] clear Z Image NVFP4 contamination for Krea2 failed: %s", e
-                )
+            _clear_zimage_parity_contamination_for_sdxl()
+        except Exception as e:
+            logging.warning(
+                "[HSWQ INT8] clear Z Image NVFP4 contamination for Krea2/DiT failed: %s", e
+            )
         model_options = {}
-        # Krea2 ConvRot INT8 needs the SAME low-rank residual LoRA bake +
-        # forward as Krea2 ConvRot NVFP4 (INT8 8-bit requant rounds away small
-        # style-LoRA deltas just like 4-bit). Gate on the Krea2 txtfusion
-        # projector only - never other DiT (FLUX), SDXL, or Z Image ConvRot INT8.
-        is_krea2 = checkpoint_is_krea2(unet_path)
+        # ConvRot INT8 DiT / Lumina2 / Krea2 (is_int8 and is_convrot and not needs_conv2d)
+        # need low-rank residual LoRA bake + forward (INT8 8-bit requant rounds away small
+        # style-LoRA deltas, and stock LowVramPatch fails on INT8 ConvRot because
+        # MixedPrecisionOps.Linear sets want_requant=False for int8_tensorwise and
+        # _dit_quant_lock skips dequantization on Step 2+). Low-rank residual keeps the
+        # packed QT untouched in VBAR/mmap and adds the exact FP16/BF16 delta in Linear.forward.
         krea2_bake_ok = False
-        if is_krea2 and not _aimdo_dynamic:
-            try:
-                from ..nodes.krea2_convrot_int8.comfy_quant_int8_krea2 import (
-                    apply_comfy_quant_int8_patches,
-                )
-                from ..nodes.krea2_convrot_int8.int8_lora_bake import (
-                    install_krea2_int8_lora_bake,
-                    reset_krea2_int8_lora_bake_log_counters,
-                )
-                from ..nodes.krea2_convrot_int8.int8_forward import (
-                    reset_int8_forward_stats,
-                )
+        try:
+            from ..nodes.krea2_convrot_int8.comfy_quant_int8_krea2 import (
+                apply_comfy_quant_int8_patches as apply_krea2_convrot_int8_patches,
+            )
+            from ..nodes.krea2_convrot_int8.int8_lora_bake import (
+                install_krea2_int8_lora_bake,
+                reset_krea2_int8_lora_bake_log_counters,
+            )
+            from ..nodes.krea2_convrot_int8.int8_forward import (
+                reset_int8_forward_stats,
+            )
 
-                if apply_comfy_quant_int8_patches():
-                    krea2_bake_ok = install_krea2_int8_lora_bake(force=True)
-                reset_int8_forward_stats()
-                reset_krea2_int8_lora_bake_log_counters()
-                if krea2_bake_ok:
-                    logging.info(
-                        "[HSWQ INT8] Krea2 ConvRot INT8 residual LoRA bake+forward "
-                        "installed: %s",
-                        unet_name,
-                    )
-                else:
-                    logging.warning(
-                        "[HSWQ INT8] Krea2 ConvRot INT8 residual LoRA install "
-                        "failed; LoRA stays stock (requant): %s",
-                        unet_name,
-                    )
-            except Exception as e:
-                logging.warning(
-                    "[HSWQ INT8] Krea2 ConvRot INT8 LoRA install failed: %s", e
+            if apply_krea2_convrot_int8_patches():
+                krea2_bake_ok = install_krea2_int8_lora_bake(force=True)
+            reset_int8_forward_stats()
+            reset_krea2_int8_lora_bake_log_counters()
+            if krea2_bake_ok:
+                logging.info(
+                    "[HSWQ INT8] ConvRot INT8 DiT/Krea2 residual LoRA bake+forward "
+                    "installed: %s",
+                    unet_name,
                 )
+            else:
+                logging.warning(
+                    "[HSWQ INT8] ConvRot INT8 DiT/Krea2 residual LoRA install "
+                    "failed; LoRA stays stock (requant): %s",
+                    unet_name,
+                )
+        except Exception as e:
+            logging.warning(
+                "[HSWQ INT8] ConvRot INT8 DiT/Krea2 LoRA install failed: %s", e
+            )
 
         logging.info(
             "[HSWQ INT8] DiT/Krea2 ConvRot — stock-equivalent load "
@@ -3558,18 +3605,15 @@ def load_unet_hswq_weight_dtype(unet_name, weight_dtype, hswq_bake=True, **kwarg
             flush=True,
         )
         model = comfy.sd.load_diffusion_model(unet_path, model_options=model_options)
-        # Stamp the HSWQ-path choice so the Dynamic.load bake hooks (built at
-        # import time) can be skipped on the stock path.
         try:
-            _bk = bool(hswq_bake)
-            setattr(model, "_hswq_bake_enabled", _bk)
+            setattr(model, "_hswq_bake_enabled", True)
             if getattr(model, "model", None) is not None:
-                setattr(model.model, "_hswq_bake_enabled", _bk)
+                setattr(model.model, "_hswq_bake_enabled", True)
         except Exception:
             pass
         if krea2_bake_ok:
-            # Stamp for the Krea2 bake hook (mirrors the NVFP4 loader stamp; the
-            # inner-model stamp survives ModelPatcher clones made by LoRA nodes).
+            # Stamp for the ConvRot INT8 residual bake hook (survives ModelPatcher
+            # clones made by LoRA / DisTorch2 nodes).
             model._hswq_krea2_int8_pack = True
             inner_model = getattr(model, "model", None)
             if inner_model is not None:
@@ -3802,3 +3846,21 @@ def install_int8_option_dispatch(node_class_mappings) -> bool:
         sdxl_cls.load_checkpoint = load_checkpoint
 
     return True
+
+def _hswq_ensure_loader_scope_at_import() -> None:
+    """Import-time install of the stock CheckpointLoaderSimple INT8 conv scope.
+
+    Without this, an SDXL INT8 checkpoint loaded via the stock CheckpointLoaderSimple
+    node goes through comfy's pick_operations -> mixed_precision_ops with no Conv2d
+    class injected (scope closed). v0.44's stock MixedPrecisionOps has no Conv2d, so
+    the int8 weights load as raw int8 values cast to fp16 and the model converts the
+    forward to inf/NaN (black images). Scoped explicitly to SDXL/SD1.5-style INT8
+    packs; Krea2/DiT/MOSS load paths are untouched.
+    """
+    try:
+        _patch_checkpoint_loader_simple_int8_scope()
+    except Exception:
+        pass
+
+
+_hswq_ensure_loader_scope_at_import()

@@ -7,6 +7,109 @@
   </tr>
 </table>
 
+## Version 3.8.1
+
+- 修复：**HSWQ Torch Compile 节点的 torch.compile 在 MOSS-Image ConvRot INT8 包上不再产生精度偏差或原生崩溃** —— 编译路径上的两个缺陷。（1）dynamo 会追踪进 `comfy_kitchen.int8_linear` 与 `comfy.ops.linear_input_act`。融合的 situ + 在线旋转 INT8 GEMM 通过 `__dlpack__` 把 tensor 交给 nanobind 内核，无法在 FakeTensor 上运行，因此追踪要么以 `Cannot access data pointer` 报错收场，要么产生与 eager 不同的编译输出（在 Block 0 `ffn_down` 的 `situ` GEMM 上实测：`rel_l2=1.368`，两个入口改为 opaque 后为 `0.0`）。现在两者都对 dynamo 标记为 opaque：GEMM 以真实 tensor 走 eager，其余部分保持编译。（2）whole_model 编译会让第一个 block 运行在 comfy-aimdo 的分配记录区域内（`malloc_graph_begin` 加逐 block 的 `prefetch_queue_pop`），编译器自身的分配会进入记录图，进程在第一块 USDU tile 上原生崩溃（`Windows fatal exception: code 0x80000003`，位于 `StorageImpl::~StorageImpl` 经 `c10::cuda::warn_or_error_on_sync`）。节点现在仅在编译后的模型调用期间关闭 ComfyUI 的分配图（在 APPLY_MODEL wrapper 内翻转 `args.disable_comfy_compiler`，`finally` 中还原），记录区域不再看到编译器的分配，未编译的模型保持原配置不变。新增 `compile_scope` 控件（`per_block` / `whole_model`，追加在末尾以保持已保存 workflow 的控件顺序）选择 torch.compile 作用到哪些模块。在 Moody-Moss-Mix ConvRot INT8 包（inductor、max-autotune-no-cudagraphs、whole_model）的完整多 tile USDU 运行上实测：编译正常应用，全部 tile 完成，原生崩溃不再出现。
+- 查看 [发布说明 v3.8.1](v3.8.1.md)。
+
+## Version 3.8.0
+
+- 修复：**MOSS-Image 提示词增强节点现在也能在 Instruct checkpoint 上扩展提示词，且 CLIP INT8 GEMM 会等待权重驻留** —— 同一路径上的两个缺陷。（1）节点此前始终前置已闭合的 `<think>` 回合。Thinking checkpoint 需要它才能立即作答，但 Instruct checkpoint 会把该回合当作正文：在 Instruct 包上实测，生成在 `user` 之后即结束（4 个 token，立刻输出结束 token），耗尽整个 `max_length` 预算并原样返回请求，因而没有产出任何提示词。节点现在先尝试已闭合回合，若结果不是真正成文的提示词，则改用普通 assistant 回合重试，并保留可用的一次；Thinking 路径保持不变。（2）`patches/clip_int8_gemm/arm.py` 直接读取 `self.weight`，没有经过 `CastBiasWeightContext`，因此仍卸载在主机上的权重会直接进入 `int8_linear`，而其中的 `weight.to(device=...)` 属于主机到设备的拷贝。在 CUDA graph 捕获期间该拷贝会被拒绝（`Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned`），导致文本生成直接失败。现在仅当权重已位于计算设备上时才使用 INT8 GEMM，否则走 stock 路径，让权重经由加载器的流搬入。在两个已公开的 checkpoint（Thinking 与 Instruct ConvRot INT8）上实测：增强节点返回完整提示词，残差 GEMM 完成且不再出现捕获错误。README 已写明两种模型、已验证的 checkpoint，以及图像解析必须使用视觉语言模型。
+- 查看 [发布说明 v3.8.0](v3.8.0.md)。
+
+## Version 3.7.9
+
+- 新增：**HSWQ UNet Loader 上的 QwenImage ConvRot W4A8** —— 新的 `QwenImage ConvRot W4A8` weight_dtype（也可经 `default` 自动检测到达，分发顺序 INT8 → NVFP4 → W4A8），面向由 `asym_w4a8_int8` 层加 `int8_tensorwise` 保护层构成的 Qwen Image 混合包。打包布局与残差机制与 Flux1 相同：打包后的 4-bit 权重不会被改写，INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 factorised residual 加在 stock grouped-int8 GEMM 之后。Qwen Image 包不含 Conv2d，且形状关键的嵌入层权重不在打包范围内，因此加载器只对 `img_in.weight` 做形状校验（该键是 ComfyUI 的 Qwen Image 检测器读取 `in_channels` 的依据）；若某个包把该键也打包了，则明确报错停止。Qwen 包（`nodes/qwen image convrot w4a8/`）与 Flux1 包完全分离（独立权重类型名、独立模块标签、无共享状态），残差计数器在每次加载时清零，`EVIDENCE` 行始终报告当前运行的覆盖（`terms_set` / `residual_layers` / `residual_hits`）。已在真实 HSWQ 包上用 DisTorch2 加载器实测：legacy `ModelPatcher` 放置、部分加载、bake 与残差统计与普通加载器路径一致。
+- 查看 [发布说明 v3.7.9](v3.7.9.md)。
+
+## Version 3.7.8
+
+- 改进：**包名称现在同时标出三种 ConvRot 层级** —— Registry 显示名称与包描述（`pyproject.toml`）、以及 README 标题（英文 + 中文），现在为 `ComfyUI-HSWQ-ConvRot-INT8/ConvRot-W4A8/ConvRot-NVFP4-Loader-and-Tools` / 加入 Flux1 Hybrid ConvRot W4A8 加载器。仅名称变更：节点类、`weight_dtype` 选项、文件名与加载行为均不变，未触碰任何代码。
+- 查看 [发布说明 v3.7.8](v3.7.8.md)。
+
+## Version 3.7.7
+
+- 修复：**ComfyUI v0.46.0 上的 DisTorch2 —— 补丁后的 `load_models_gpu` 不再报 `ImportError: cannot import name 'lowvram_available'`** —— ComfyUI v0.46.0 从 `comfy.model_management` 中删除了 `lowvram_available` 模块全局变量（directml 移除，`c5751c81ab`），因此 `distorch/distorch_2.py` 第 50 行的 `from comfy.model_management import ... lowvram_available ...` 在每次 DisTorch2 加载时都失败。补丁现在通过一个小的兼容助手读取该全局变量：存在时（ComfyUI <= 0.45.x）沿用旧值，不存在时（v0.46.0+）返回 `True` —— 这正是 v0.46.0 自身改写后的条件 `(vram_set_state == LOW_VRAM or NORMAL_VRAM) and not force_full_load` 的语义。两条 ComfyUI 线上行为均不变；仅改动 `distorch/distorch_2.py`（一个模块级助手、import 行、以及引用该全局变量的那一个 `if`）。
+- 查看 [发布说明 v3.7.7](v3.7.7.md)。
+
+## Version 3.7.6
+
+- 新增：**HSWQ UNet Loader 上的 Flux1 ConvRot W4A8** -- 新的 `Flux1 ConvRot W4A8` weight_dtype（也可经 `default` 自动检测到达，分发顺序 INT8 → NVFP4 → W4A8），面向由 170 个 `asym_w4a8_int8` 层加 144 个 `int8_tensorwise` 保护层构成的 Flux1 混合包。打包后的 4-bit 权重不会被改写：INT8 保护层走 requant 化的 LoRA bake，每个 W4A8 层把 LoRA delta 作为 factorised residual 加在 stock grouped-int8 GEMM 之后。加载器先装载 INT8 栈、再装载 W4A8 栈（带保护层的混合包不会被 INT8 栈抢走），重复装载始终只得到一组 INT8+W4A8（不再嵌套），残差执行以 `EVIDENCE` 行输出（首次命中、每 500 次、以及结束时的统计：`terms_set` / `residual_layers` / `residual_hits`）。已在真实包 `F1D_unlockV3_hswq_r170_hybid_convrot_w4a8.safetensors` 上实测：`baked 170 W4A8 layers as residuals (skipped non-W4A8 keys=144)`、`terms_set=170`、INT8 侧 `total=144 requant=144 int8_round=0 shape_skip=0`、`residual_layers=170` / `residual_hits=1700`（170 层 × 16 step 中 EasyCache 跳过 6 后的 10 个有效 step）。
+- 查看 [发布说明 v3.7.6](v3.7.6.md)。
+
+## Version 3.7.5
+
+- 修复：**HSWQ fast-disk guard —— 改为在 ComfyUI 的提前导入检查之后装载，启动时不再报「Torch already imported」** —— 原先前置启动脚本会立即安装 fast-disk guard，这会在 ComfyUI 自身的 `main.py:262` 检查之前导入 `comfy.memory_management`（从而导入 `torch`），因此每次启动都会记录 `WARNING: Potential Error in code: Torch already imported, torch should never be imported before this point.`。现在改为在 `comfy.memory_management` 完整加载之后的第一次导入时装载 —— 即 `import comfy.utils` 内部，紧随该检查之后、且远早于 `comfy_aimdo.control.init_devices` —— 警告消失，而 guard 仍会在 aimdo 初始化之前就位。五个子补丁均报告已应用（`control`、`host_buffer`、`model_vbar`、`vram_buffer`、`mem_slice`），DiT 量化权重锁与 INT8 ControlNet 追加补丁不变，fast-disk 未被禁用也未被替换。
+- 查看 [发布说明 v3.7.5](v3.7.5.md)。
+
+## Version 3.7.4
+
+- 修复：**HSWQ SAM3 Loader（ConvRot INT8）—— 打开保存的工作流时不再把模型标记为缺失** —— 打开保存的工作流时，前端会把恢复出来的文件名与下拉列表的选项比对，而此时选项列表仍属于恢复之前设置的文件夹，因此该节点被标记为「缺失模型」。现在下拉列表会列出工作流恢复出的文件夹，并在该列表就绪后重新执行前端的缺失模型扫描，节点不再被标记为缺失。文件下拉列表仍会跟随 `sam3_dir` 中填写的文件夹，模型仍只从该文件夹加载。
+- 查看 [发布说明 v3.7.4](v3.7.4.md)。
+
+## Version 3.7.3
+
+- 新增：**HSWQ SAM3 Loader（ConvRot INT8）节点** -- 面向 ConvRot / TensorWise INT8 量化 SAM3（Segment Anything 3）检查点的 ComfyUI 加载节点。模型以 8 位精度（`QuantizedTensor` / `TensorWiseINT8Layout`）直接驻留 VRAM，并通过 `comfy_kitchen` 的 `int8_linear` 内核（带 `convrot` 在线激活旋转）执行；返回 SAM3 的 `model`（MODEL）以及检查点自带的文本编码器 `clip`（CLIP）。模型文件与加载来源文件夹分别选择（`sam3_name` + 必填的 `sam3_dir`）；文件下拉列表的选项会跟随 `sam3_dir` 中填写的文件夹。非 4 倍数维度的层（如 `K=2` 的 `boxRPB_embed_x`）自动回退为 float 精度计算，而所有重型 backbone 与 transformer 块仍以加速的 INT8 运行。非 INT8（FP16）SAM3 检查点正常加载（不附加 `MixedPrecisionOps`）。兼容 **HSWQ SAM3 Detect** 节点与 ComfyUI 原生 SAM3 检测 / 跟踪节点。
+- 查看 [发布说明 v3.7.3](v3.7.3.md)。
+
+## Version 3.7.2
+
+- 新增：**HSWQ Load IPAdapter Model 节点** -- ComfyUI 加载器节点，可从任意文件夹加载 IP-Adapter 模型。可直接替代 ComfyUI IPAdapter Plus 的 `IPAdapter Model Loader`（输入 `ipadapter_file` + `ipadapter_dir`，输出 `IPADAPTER`）。无 `comfy_quant` 的 float pack 与内置节点逐字节等价（相同的 key 布局自动识别 `image_proj` / `ip_adapter`、相同的 `plusv2` / `unnorm` 文件名标志、相同的输出）。ConvRot INT8 pack 保持 INT8 代码：每个声明层被安装为 `ConvRotInt8Linear`，其 `int8_weight` 缓冲保存 INT8 代码、`weight_scale` 缓冲保存 float32 的 per-out-channel scale，forward 调用 `comfy_kitchen.int8_linear(..., convrot=True)`，因此 Hadamard 激活旋转发生在 INT8 GEMM 内部。模型只从 `ipadapter_dir` 指定的文件夹加载；留空会被拒绝，不会回退到其它文件夹。
+- 查看 [发布说明 v3.7.2](v3.7.2.md)。
+
+## Version 3.7.1
+
+- 新增：**HSWQ Load CLIP Vision 节点** -- ComfyUI 内置 "Load CLIP Vision" 的直接替代节点（输入 `clip_name`，输出 `CLIP_VISION`）。无 `comfy_quant` 的 float pack 通过 `comfy.clip_vision.load` 逐字节等价于 stock 节点；ConvRot INT8 pack（如 `CLIP-ViT-H-14_hswq_convrot_int8.safetensors`）的声明层会被原地替换为 `mixed_precision_ops` `Linear`（`int8_tensorwise`，`convrot=True`），通过 `comfy_kitchen` 执行真正的 INT8 GEMM。验证：声明的 92 / 92 层全部 armed，INT8 与 FP16 的 image_embeds cosine 0.999988，rel_l2 0.496 %，全部 finite。仅接受所有 `comfy_quant` 层均为 `int8_tensorwise` 的 pack；其它格式会被显式 `RuntimeError` 拒绝，避免静默地把代码值当作 float 计算。
+- 查看 [发布说明 v3.7.1](v3.7.1.md)
+
+## Version 3.7.0
+
+- 新增 / 修复：**ConvRot INT8 与 Hybrid ConvRot NVFP4 模型（Z Image 与 Krea2）全面支持 LoRA 与 LoKr（Kronecker 积）** -- 针对 ComfyUI 官方重构的 `WeightAdapterBase`（`LoRAAdapter`、`LoKrAdapter`）导致的形状不匹配（`11363x6144 and 1536x1536`）及量化重算丢失问题，全面升级了 HSWQ 低秩残差烘焙与前向计算体系：
+  - **适配 ComfyUI WeightAdapter 架构变革**：彻底解决上游将 LoRA 内部管理重构为面向对象 `WeightAdapterBase` 体系后引发的不兼容。HSWQ 绕过传统「反量化 → 叠加 → 重新量化」导致的微小差值（0.1%-0.8%）被 8bit/4bit 量化精度截断抹除以及 ConvRot 阿达马旋转基底破坏的问题，保留打包量化权重并在 Forward 阶段无损叠加浮点残差。
+  - **原生 LoKr（LyCORIS Kronecker 积）残差前向计算**：`_extract_lora_residual` 与 `_add_krea2_lora_residual` / `add_zi_lora_residual` 现已原生识别并提取 `LoKrAdapter` 权重（`w1`, `w2`）。针对 Krea2 等广泛使用的 LoKr 格式 LoRA（如 `realism_engine_krea2_v3.1`），前向计算通过分组张量变换（`inp.reshape(*inp.shape[:-1], q, s)`）执行高效的 Kronecker 积运算 $(W_1 \otimes W_2)x$，无需实例化庞大的稠密权重矩阵，彻底消除维度不匹配崩溃。
+  - **全架构全要素通过验证**：实测确认 Z Image Hybrid NVFP4、Z Image ConvRot INT8 与 Krea2 ConvRot INT8 全格式在单卡及 DisTorch2 多卡克隆环境下，LoRA / LoKr 均完美生效并保持浮点精度与显存压缩优势。
+  - **修复 UnboundLocalError**：修复了 `patches/comfy_quant_int8.py` 中函数内部同名导入遮蔽模块全局变量导致的 `UnboundLocalError: cannot access local variable 'apply_comfy_quant_int8_patches'` 加载崩溃。
+- 查看 [发布说明 v3.7.0](v3.7.0.md)
+
+## Version 3.6.9
+
+- 新增：**ControlNet 模型的量化 Conv2d 支持** -- 此前的 ControlNet pack 将全部 Conv2d 权重保留在 FP16，压缩率因此受限：SD1.5 ControlNet 携带约 440 MB 的 3×3 conv 权重（占文件 64%），从未离开 FP16，pack 压缩率停留在约 15.9%，而 Linear 半边单独压缩了 44%。当 checkpoint 实际携带量化 Conv2d 层时，加载器现在注入 HSWQ 量化 Conv2d（沿 in_channels 旋转、per-out-channel scale `[out, 1, 1, 1]`、在线激活旋转）：
+  - **检测**：`nodes/hswq_load_convrot_int8_controlnet.py` 与 `nodes/hswq_model_patch_loader.py` 中新增 `_has_int8_comfy_quant_conv2d()`，仅当某个 `int8_tensorwise` `comfy_quant` 层落在 4D 权重上时返回 True。量化层全为 Linear 的 pack 加载路径逐字节保持不变。
+  - **注入**：`custom_operations` 现在在 `_int8_quant_conv_scope()` 内构建，并显式应用 `_patch_ops_decode_and_conv()` -- 没有它 ops 类上没有 Conv2d，int8 载荷会被当作 float 读取。patch 失败将抛出并中止加载，而不是静默通过。
+  - **实测（SD1.5 recolor ControlNet，61 个 Conv2d 中量化 24 个 -- 其余 37 个 in_channels 不能被 group size 整除）**：pack 607,603,903 B → 411,127,471 B（**压缩率 43.1%**，−187.4 MiB）；route declared 77 / INT8 77 / not applied 0；与 source 的输出差 cosine mean 0.9996957 / min 0.9996680；256 项 gate mean 0.999861 / min 0.999834 PASS；渲染帧目视检查无伪影。仅 Linear 的 pack 实测 cosine mean 0.9997190 / min 0.9996969 -- Conv2d 一半以 2.3e-05 的 cosine 代价换来 187.4 MiB。
+  - **回归**：既有仅 Linear 的 ControlNet pack 加载不变（`applies`，53/53），Qwen-Image model patch 路径加载不变（602 张量）。
+- 查看 [发布说明 v3.6.9](v3.6.9.md)
+
+## Version 3.6.8
+
+- 修复：**SDXL ConvRot INT8 走 stock CheckpointLoaderSimple 时输出全黑图（ComfyUI v0.44 更新后）** -- ComfyUI 更新至 v0.44.0 后，通过 stock `CheckpointLoaderSimple` 节点加载 SDXL ConvRot INT8 checkpoint 会出现整图全黑（任务状态 success、latent 全为 NaN）：
+  - **根因**：ComfyUI stock `MixedPrecisionOps` 只含 `Linear` / `MoEExperts` / `Embedding`，**没有 `Conv2d` 类**（至少自 v0.42.5 起如此，经 git 历史实测确认）。HSWQ 的量化 Conv2d 只在 **INT8 conv scope 打开期间**注入到该 ops 类中，而 scope 仅由 loader 专用加载路径打开 -- `comfy.sd.load_checkpoint_guess_config`（stock 节点直接调用的路径）从不打开它。于是 v0.44 下 conv 权重以 **int8 原始值直接 cast 成 fp16（`weight_scale` 未应用）**加载，每个输出通道被放大到正确的约 `1/scale_i` ~ **1300 倍**（实测：loader 侧 std 29.255 vs 正确 dequant std 0.02229）。forward 激活值溢出 fp16（实测首个 inf 出现在 `input_blocks.3.0.op`），下一层 GroupNorm 把所有元素转成 NaN，DiT 输出全 NaN -- 即全黑图。FP16 checkpoint 不受影响，因为其加载根本不走向量化路径。
+  - **修复**（`patches/comfy_quant_int8.py`）：新增围绕 `comfy.sd.load_checkpoint_guess_config` 的 wrapper，**仅当 checkpoint 为 SDXL/SD1.5 系 INT8 pack**（按 block key 检测：存在 `input_blocks` / `middle_block` / `output_blocks` 且不含 DiT block key -- `checkpoint_needs_hswq_int8_conv2d`）时，在加载窗口打开 INT8 conv scope。scope 内 loader 的 `mixed_precision_ops_force_conv` 注入 HSWQ 量化 Conv2d，其 `_load_from_state_dict` 构建带 scale 与 ConvRot 元数据的真实 `QuantizedTensor`/`TensorWiseINT8Layout` 权重并在线旋转激活。该 wrapper 在 import 时安装（`_hswq_ensure_loader_scope_at_import()`），对任何 stock CheckpointLoaderSimple 加载即刻生效。**不含 SDXL/SD1.5 block key 的 checkpoint（Krea2、FLUX/DiT、MOSS）完全绕开 wrapper，不受影响。ComfyUI core 未作任何修改。**
+  - **实测（对 `perfectionRealisticILXL_80_hswq_r32_1on_convrot_int8` 的单次 `apply_model` forward 探针）**：加载后 `op.weight` 为 `QuantizedTensor` / `TensorWiseINT8Layout` 且 `_hswq_convrot=True`（HSWQ Conv2d 在位，自有 `_load_from_state_dict`）。DiT forward 输出为有限值 -- **mean -0.0344 / std 0.7010 / nan 0 / inf 0** -- 对比修复前的全 NaN 输出。
+  - **PromptServer AttributeError 修复**（`model_management_mgpu.py`）：ComfyUI 不再在类定义时定义 `PromptServer.instance`（由服务器在启动时创建），在脱离服务器的 offload 路径中直接读取会以 `type object 'PromptServer' has no attribute 'instance'` 崩溃。3 处直接读取全部改为 `getattr(server.PromptServer, "instance", None)` -- 恢复「未初始化时为 None」的良性行为。
+- 查看 [发布说明 v3.6.8](v3.6.8.md)
+
+## Version 3.6.7
+
+- 添加：**HSWQ Moss-Image Prompt Enhancer**（`HSWQMossImagePromptEnhancer`）-- 专为 MOSS-Image 模型打造的提示词扩展与文本编码一体化节点，作为标准 `CLIP Text Encode (Prompt)` 节点的直接无缝替代方案：
+  - **Vision-Language Model (VLM) 视觉多模态集成**：新增 `vision_llm` 下拉菜单，动态扫描并列出 `ComfyUI/models/clip` 下的大模型（如 `Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors`）。接入参考图像（`image`）时，由 VLM 深入解析画面视觉特征并自主撰写精细化的重构提示词，再经直连的 Qwen3.5-9B 文本编码器直接输出 MOSS-Image 所需的 `conditioning`。
+  - **内嵌官方 8,398 字符提示词工程规范**：完整内置涵盖 8 大视觉维度（主体、动作、空间、场景、构图、光影、色调、原文文字严格保留）及参考图像分析规则的官方提示词工程 System Prompt。
+  - **Thinking 思考模型闭合保护**：采用专用 Prompt 模板（`NO_THINK_VISION_TEMPLATE` / `NO_THINK_TEXT_TEMPLATE`），向 Assistant 注入已预闭合的空 `<think>\n\n</think>\n` 块，物理阻止思考模型（如 Qwen3-Thinking）陷入思维链循环，强制其在数秒内直接输出最终提示词。
+  - **健壮容错与双路输出**：配备 `_partition_thinking` 内容兜底恢复逻辑，同时输出供采样器使用的 `conditioning` 与完整的提示词文本 `expanded_caption`（STRING），并支持前端直接展示（`OUTPUT_NODE = True`）。
+- 查看 [发布说明 v3.6.7](v3.6.7.md)
+
+## Version 3.6.6
+
+- 添加：**CLIP 文本塔启用真正的 INT8 GEMM** -- ComfyUI 的 `int8_tensorwise` 算法声明为 `quantize_input: False`，属于 **weight-only** 格式：权重虽以 int8 留在显存，但每次矩阵乘都会先 dequant，真正的 INT8 GEMM（`comfy_kitchen` 的 `int8_linear`）根本走不到。共有两处阻塞：
+  - **根因 1 - 量化矩阵乘被关闭**：`comfy/sd1_clip.py` 以 `mixed_precision_ops(quant_config, dtype, full_precision_mm=True)` 构建文本编码器，而 `full_precision_mm=True` 会使 `MixedPrecisionOps.Linear.forward` 中的 `_use_quantized` 为 false，输入同样不会被量子化。
+  - **根因 2 - weight-only 分支会 dequant 权重**：即使打开量化矩阵乘，`forward_comfy_cast_weights` 的 weight-only 路径仍会在 `F.linear` 前把权重 dequant，结果依旧是用 int8 体积跑 fp16 GEMM。
+  - **对策**：在 import 时安装的 runtime arm（`patches/clip_int8_gemm/arm.py`）包装 `comfy.ops.mixed_precision_ops`，使量子化调用方拿到 `full_precision_mm=False`；同时包装 `MixedPrecisionOps.Linear.forward_comfy_cast_weights`，让 `TensorWiseINT8Layout` 权重不再被 dequant，而是连同在线 ConvRot 激活旋转一起交给 `int8_linear`。**ComfyUI core 未作任何修改**；仅 `TensorWiseINT8Layout` 层走新路径，其他 layout 全部保持 stock 行为。
+  - **补全缺失的 `text_projection`**：CLIP-L checkpoint 可能不带 `text_projection`，在 stock 路径下无害，但 INT8 GEMM 会带着 `None` 权重走到该投影并以 `'NoneType' object has no attribute 'device'` 崩溃。arm 在加载时以 fp16 零矩阵补全。
+  - **实测（CLIP ViT-L/14，RTX 5060 Ti，batch 1，11 轮 CUDA event 计时取中位数，两次独立运行复现）**：FP16 参照 14.05 / 14.56 ms；INT8 pack 走 stock 路径 27.77 / 26.37 ms 且 **`int8_linear` 调用 0 次**；INT8 pack 启用 arm 后 19.53 / 19.74 ms 且 **`int8_linear` 调用 73 次** —— 相对 stock 路径 **-29.7 %**，而 stock 路径原本比 FP16 **慢 1.9 倍**。全部已发布 CLIP pack 均确认走 INT8 GEMM：`clip_l` 70 次、`ViT-L-14-BEST-smooth-GmP` 64 次、`Long-ViT-L-14` 73 次。
+  - **保真度（256 条固定种子 42 验收集合，对比 FP16 基线）**：stock 路径 mean 0.999792 / min 0.999641 / p5 0.999711；启用 arm 后 mean 0.999712 / min 0.999548 / p5 0.999616 —— 该微小变化是动态激活量化的预期代价，两者都远高于验收阈值。
+  - **体积不变**：pack 仍保持 ConvRot INT8 权重布局（文件 1631.80 MB -> 413.20 MB，常驻权重 235.90 MB -> 118.48 MB）。
+- 查看 [发布说明 v3.6.6](v3.6.6.md)
+
 ## Version 3.6.5
 
 - 添加：**SD1.5 ConvRot INT8 支持** -- SD1.5 ConvRot INT8 技术栈登陆加载器：专用内置模块 `nodes/sd1.5 int8/` 把在 HSWQ 仓库基准栈中开发、生产实测验证过的 SD1.5 技术栈移植进加载器，并为 **HSWQ Checkpoint Loader** 节点新增 **`SD1.5 ConvRot INT8`** `weight_dtype` 选项：

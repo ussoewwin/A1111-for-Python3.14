@@ -12,17 +12,20 @@ Why this exists (vs KJ TorchCompileModelAdvanced alone):
 - ``backend=cudagraphs`` with USDU / multi-tile shapes hits
   ``cudaMallocAsync`` / ``checkPoolLiveAllocations`` pool errors. Defaults
   forbid that combination.
-- Distorch dynamic VRAM weight cast must graph-break (same idea as KJ aimdo
-  patch) or USDU recompiles explode.
-- On Windows, other nodes (e.g. SeedVR2) may raise ``compile_threads`` and set
-  ``worker_start_method=spawn``. Spawn children re-import ``main.py`` with the
-  parent ``sys.path`` where ``nodes.py`` already inserted ``comfy/`` first.
-  That shadows ComfyUI's ``utils`` package with ``comfy/utils.py`` and crashes::
+- ComfyUI's ``nodes.py`` inserts ``comfy/`` first on ``sys.path``, so an inductor
+  compile worker started from this process resolves ``import utils`` to
+  ``comfy/utils.py`` and crashes::
 
       ModuleNotFoundError: No module named 'utils.install_util'
 
-  This node forces serial inductor compile (``compile_threads=1``) so that
-  ProcessPool spawn is not used for HSWQ compile.
+  This node hands the workers a ``TORCH_CUSTOM_PYTHONPATH`` without ``comfy/``,
+  which makes ``utils`` resolve to ComfyUI's ``utils`` package again.
+- ``comfy_kitchen.int8_linear`` and ``comfy.ops.linear_input_act`` are marked
+  opaque to dynamo so fused ConvRot + activation kernels run eagerly without
+  FakeTensor ``__dlpack__`` errors or inductor divergence.
+- ComfyUI's aimdo allocation graph (``args.disable_comfy_compiler``) is kept off
+  while the compiled model call runs, preventing native aborts when inductor
+  allocates during the first compiled block.
 
 Uses ComfyUI core ``comfy_api.torch_helpers.set_torch_compile_wrapper`` —
 no KJNodes dependency.
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 import torch
 
@@ -41,75 +45,116 @@ if not logger.handlers:
 logger.setLevel(logging.INFO)
 logger.propagate = False
 
-_DISTORCH_COMPILE_PATCHED = False
 _INDUCTOR_COMFY_HARDENED = False
+_INT8_OPAQUE_PATCHED = False
+_LINEAR_INPUT_ACT_OPAQUE_PATCHED = False
+_MALLOC_GRAPH_OFF_KEY = "hswq.torch_compile.malloc_graph_off"
 
 
 def _configure_inductor_for_comfy() -> None:
-    """Force serial inductor compile so spawn workers never re-import main.py.
-
-    ComfyUI ``nodes.py`` does ``sys.path.insert(0, .../comfy)``. Spawn children
-    inherit that path; ``import utils`` then binds ``comfy/utils.py`` (module)
-    instead of ``ComfyUI/utils/`` (package) → ``utils.install_util`` fails.
-    """
+    """Give inductor's compile workers a ``sys.path`` where ComfyUI's ``utils`` is a package."""
     global _INDUCTOR_COMFY_HARDENED
     if _INDUCTOR_COMFY_HARDENED:
         return
     _INDUCTOR_COMFY_HARDENED = True
 
-    # Env wins for inductor decide_*; set before touching config when possible.
-    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
-    # Avoid ProcessPoolExecutor(spawn) path used when worker_start_method=spawn.
-    os.environ.setdefault("TORCHINDUCTOR_WORKER_START", "subprocess")
-    os.environ.pop("TORCHINDUCTOR_PIPELINE_GEMM_AUTOTUNING", None)
-    os.environ.pop("TORCHINDUCTOR_AUTOTUNE_IN_SUBPROC", None)
-
     try:
-        import torch._inductor.config as inductor_config
-    except Exception as e:
-        logger.warning("[HSWQ TorchCompile] could not import inductor config: %s", e)
+        import comfy as _comfy_pkg
+
+        pkg_file = getattr(_comfy_pkg, "__file__", None)
+        if pkg_file:
+            comfy_dir = os.path.dirname(os.path.abspath(pkg_file))
+        else:
+            paths = list(getattr(_comfy_pkg, "__path__", ()) or ())
+            if not paths:
+                raise RuntimeError("comfy has neither __file__ nor __path__")
+            comfy_dir = os.path.abspath(paths[0])
+        comfy_root = os.path.dirname(comfy_dir)
+    except Exception as exc:
+        logger.warning(
+            "[HSWQ TorchCompile] could not locate the ComfyUI root for compile workers: %s",
+            exc,
+        )
         return
 
-    prev_threads = getattr(inductor_config, "compile_threads", None)
-    prev_start = getattr(inductor_config, "worker_start_method", None)
-    inductor_config.compile_threads = 1
-    if hasattr(inductor_config, "worker_start_method"):
-        # subprocess uses compile_worker.__main__, not ComfyUI main.py.
-        inductor_config.worker_start_method = "subprocess"
-    if hasattr(inductor_config, "pipeline_max_autotune_gemm"):
-        inductor_config.pipeline_max_autotune_gemm = False
-    if hasattr(inductor_config, "autotune_in_subproc"):
-        inductor_config.autotune_in_subproc = False
-
-    # Drop any already-warmed spawn ProcessPool (e.g. SeedVR2 raised threads).
-    try:
-        from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
-
-        shutdown_compile_workers()
-        if hasattr(AsyncCompile.process_pool, "cache_clear"):
-            AsyncCompile.process_pool.cache_clear()
-        if hasattr(AsyncCompile.pool, "cache_clear"):
-            AsyncCompile.pool.cache_clear()
-    except Exception as e:
-        logger.debug("[HSWQ TorchCompile] compile worker shutdown skipped: %s", e)
-
-    try:
-        from torch._inductor.autotune_process import AutotuneProcessPool
-
-        if hasattr(AutotuneProcessPool, "shutdown_instance"):
-            AutotuneProcessPool.shutdown_instance()
-        elif getattr(AutotuneProcessPool, "_instance", None) is not None:
-            AutotuneProcessPool._instance = None
-    except Exception:
-        pass
-
+    kept = [p for p in sys.path if os.path.abspath(p or os.curdir) != comfy_dir]
+    if comfy_root not in kept:
+        kept.insert(0, comfy_root)
+    os.environ["TORCH_CUSTOM_PYTHONPATH"] = os.pathsep.join(kept)
     logger.info(
-        "[HSWQ TorchCompile] inductor hardened for ComfyUI "
-        "(compile_threads %s→1, worker_start_method %s→subprocess, "
-        "pipeline/autotune_subproc off)",
-        prev_threads,
-        prev_start,
+        "[HSWQ TorchCompile] compile workers resolve 'utils' from %s "
+        "(ComfyUI/comfy removed from their path; inductor settings untouched)",
+        comfy_root,
     )
+
+
+def _patch_int8_linear_for_compile() -> bool:
+    """Make ``comfy_kitchen.int8_linear`` opaque to dynamo."""
+    global _INT8_OPAQUE_PATCHED
+    if _INT8_OPAQUE_PATCHED:
+        return True
+
+    try:
+        import comfy_kitchen as _ck
+    except Exception as exc:
+        logger.warning("[HSWQ TorchCompile] comfy_kitchen unavailable: %s", exc)
+        return False
+
+    stock = getattr(_ck, "int8_linear", None)
+    if stock is None:
+        return False
+    if getattr(stock, "_hswq_opaque_int8_linear", False):
+        _INT8_OPAQUE_PATCHED = True
+        return True
+
+    opaque = torch._dynamo.disable(stock)
+    opaque._hswq_opaque_int8_linear = True  # type: ignore[attr-defined]
+    opaque._hswq_stock_int8_linear = stock  # type: ignore[attr-defined]
+    _ck.int8_linear = opaque
+    _INT8_OPAQUE_PATCHED = True
+    logger.info(
+        "[HSWQ TorchCompile] comfy_kitchen.int8_linear is opaque to dynamo "
+        "(its __dlpack__ hand-off to the nanobind kernel cannot be traced)"
+    )
+    return True
+
+
+def _patch_linear_input_act_for_compile() -> bool:
+    """Make ``comfy.ops.linear_input_act`` opaque to dynamo.
+
+    MOSS-Image calls ``comfy.ops.linear_input_act(self.proj["ffn_down"], y, "situ")``
+    in every ``Block.forward``. When dynamo traces into ``linear_input_act`` before
+    reaching ``comfy_kitchen.int8_linear``, compiled output diverges from eager
+    (measured ``rel_l2=1.368`` vs ``0.0`` when opaque).
+    """
+    global _LINEAR_INPUT_ACT_OPAQUE_PATCHED
+    if _LINEAR_INPUT_ACT_OPAQUE_PATCHED:
+        return True
+
+    try:
+        import comfy.ops as _ops
+    except Exception as exc:
+        logger.warning("[HSWQ TorchCompile] comfy.ops unavailable: %s", exc)
+        return False
+
+    stock = getattr(_ops, "linear_input_act", None)
+    if stock is None:
+        return False
+    if getattr(stock, "_hswq_opaque_linear_input_act", False):
+        _LINEAR_INPUT_ACT_OPAQUE_PATCHED = True
+        return True
+
+    opaque = torch._dynamo.disable(stock)
+    opaque._hswq_opaque_linear_input_act = True  # type: ignore[attr-defined]
+    opaque._hswq_stock_linear_input_act = stock  # type: ignore[attr-defined]
+    _ops.linear_input_act = opaque
+    _LINEAR_INPUT_ACT_OPAQUE_PATCHED = True
+    logger.info(
+        "[HSWQ TorchCompile] comfy.ops.linear_input_act is opaque to dynamo "
+        "(preserves fused ConvRot + input_act accuracy)"
+    )
+    return True
+
 
 # Layer container names used by Z-Image / Lumina2 / Flux-family / Wan, etc.
 _LAYER_ATTR_NAMES = (
@@ -125,39 +170,6 @@ _LAYER_ATTR_NAMES = (
 )
 
 
-def _patch_distorch_ops_for_compile() -> None:
-    """Mark Distorch / weight-cast helpers as eager graph breaks under dynamo."""
-    global _DISTORCH_COMPILE_PATCHED
-    if _DISTORCH_COMPILE_PATCHED:
-        return
-    _DISTORCH_COMPILE_PATCHED = True
-    try:
-        import comfy.ops as ops
-    except ImportError:
-        return
-    names = (
-        "cast_bias_weight",
-        "uncast_bias_weight",
-        "cast_modules_with_vbar",
-        "resolve_cast_module_with_vbar",
-    )
-    for name in names:
-        fn = getattr(ops, name, None)
-        if fn is not None and callable(fn):
-            setattr(ops, name, torch._dynamo.disable(fn))
-    try:
-        import comfy_aimdo.torch as _at
-
-        if hasattr(_at, "get_tensor_from_raw_ptr"):
-            _at.get_tensor_from_raw_ptr = torch._dynamo.disable(_at.get_tensor_from_raw_ptr)
-    except Exception:
-        pass
-    logger.info(
-        "[HSWQ TorchCompile] marked comfy.ops weight-cast helpers as eager "
-        "(Distorch / dynamic VRAM recompile reduction)"
-    )
-
-
 def _collect_block_keys(diffusion_model) -> list[str]:
     keys: list[str] = []
     for layer_name in _LAYER_ATTR_NAMES:
@@ -171,6 +183,25 @@ def _collect_block_keys(diffusion_model) -> list[str]:
         for i in range(n):
             keys.append(f"diffusion_model.{layer_name}.{i}")
     return keys
+
+
+def _apply_malloc_graph_off_wrapper(m) -> None:
+    """Keep the aimdo allocation graph off while compiled code runs."""
+    from comfy.cli_args import args as _comfy_args
+    from comfy.patcher_extension import WrappersMP
+
+    def _hswq_malloc_graph_off_wrapper(executor, *args, **kwargs):
+        previous = getattr(_comfy_args, "disable_comfy_compiler", False)
+        _comfy_args.disable_comfy_compiler = True
+        try:
+            return executor(*args, **kwargs)
+        finally:
+            _comfy_args.disable_comfy_compiler = previous
+
+    m.remove_wrappers_with_key(WrappersMP.APPLY_MODEL, _MALLOC_GRAPH_OFF_KEY)
+    m.add_wrapper_with_key(
+        WrappersMP.APPLY_MODEL, _MALLOC_GRAPH_OFF_KEY, _hswq_malloc_graph_off_wrapper
+    )
 
 
 def _build_compile_kwargs(backend: str, mode: str, fullgraph: bool, dynamic):
@@ -253,12 +284,19 @@ class HSWQTorchCompileModel:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Mark comfy.ops cast_bias_weight etc. as eager (Distorch / dynamic VRAM).",
+                        "tooltip": "Kept for saved workflows. comfy.ops / comfy_aimdo module globals are left as ComfyUI ships them, so this switch changes nothing.",
                     },
                 ),
                 "debug_compile_keys": (
                     "BOOLEAN",
                     {"default": False, "tooltip": "Log compile keys"},
+                ),
+                "compile_scope": (
+                    ["per_block", "whole_model"],
+                    {
+                        "default": "per_block",
+                        "tooltip": "Which modules torch.compile is applied to. per_block compiles every transformer block separately; whole_model compiles the diffusion model as one graph. Both run torch.compile.",
+                    },
                 ),
             },
             "optional": {
@@ -283,12 +321,12 @@ class HSWQTorchCompileModel:
         force_parameter_static_shapes,
         patch_distorch_weight_cast,
         debug_compile_keys,
+        compile_scope="per_block",
         disable_dynamic_vram=False,
         **_kwargs,
     ):
         from comfy_api.torch_helpers import set_torch_compile_wrapper
 
-        # Before first inductor compile: kill spawn ProcessPool (utils shadow).
         _configure_inductor_for_comfy()
 
         if backend == "cudagraphs":
@@ -319,11 +357,13 @@ class HSWQTorchCompileModel:
         if hasattr(torch._dynamo.config, "force_parameter_static_shapes"):
             torch._dynamo.config.force_parameter_static_shapes = force_parameter_static_shapes
 
-        if patch_distorch_weight_cast:
-            _patch_distorch_ops_for_compile()
+        _patch_int8_linear_for_compile()
+        _patch_linear_input_act_for_compile()
 
-        # Always compile per transformer block (former toggle default ON).
-        compile_key_list = _collect_block_keys(diffusion_model)
+        if compile_scope == "whole_model":
+            compile_key_list = ["diffusion_model"]
+        else:
+            compile_key_list = _collect_block_keys(diffusion_model)
         if not compile_key_list:
             logger.warning(
                 "[HSWQ TorchCompile] No known transformer blocks found; "
@@ -341,6 +381,7 @@ class HSWQTorchCompileModel:
         except Exception as e:
             raise RuntimeError("HSWQ TorchCompile failed") from e
 
+        _apply_malloc_graph_off_wrapper(m)
         logger.info(
             "[HSWQ TorchCompile] applied keys=%d backend=%s mode=%s fullgraph=%s dynamic=%s",
             len(compile_key_list),

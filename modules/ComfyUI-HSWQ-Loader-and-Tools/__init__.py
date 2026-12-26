@@ -14,7 +14,7 @@ import logging
 import os
 from pathlib import Path
 
-__version__ = "3.6.5"
+__version__ = "3.8.1"
 
 import torch
 from packaging.version import InvalidVersion, Version
@@ -166,6 +166,19 @@ try:
         logger.warning("SAM3 load_state_dict_guess_config patch not installed")
 except Exception:
     logger.exception("SAM3 INT8 load patches failed to install")
+
+# Standalone CLIP / text-encoder INT8 GEMM: ComfyUI's int8_tensorwise is a
+# weight-only algorithm ("quantize_input": False), so the stock CLIP text path
+# dequantizes the weight for every matmul and never reaches the int8 kernel.
+# This arm keeps the weights in int8 AND runs the real int8 GEMM (with the
+# online ConvRot activation rotation) for those layers. ComfyUI core is not
+# modified; the patch is installed at import time.
+try:
+    from .patches.clip_int8_gemm.arm import _enable_int8_gemm_for_clip_text
+    if not _enable_int8_gemm_for_clip_text():
+        logger.warning("CLIP INT8 GEMM arm not installed")
+except Exception as e:
+    logger.exception("CLIP INT8 GEMM arm failed to install: %s", e)
 
 # Model Patch CPU-offload apply patch: keeps ZImageControlPatch on CPU when a
 # MODEL_PATCH was loaded with cpu_offload=True (ported ModelPatchLoaderCustom).
@@ -735,6 +748,30 @@ try:
 except Exception as e:
     logger.exception("[HSWQ NVFP4] install_nvfp4_option_dispatch: %s", e)
 
+# After INT8 / NVFP4: Flux1 hybrid ConvRot W4A8 packs also carry int8_tensorwise
+# protect layers, so this dispatch must sit outermost and claim them before the
+# INT8 default-detection claims the same pack.
+try:
+    import importlib as _importlib_w4a8
+    _w4a8_mod = _importlib_w4a8.import_module(
+        ".nodes.flux1 convrot w4a8", __name__
+    )
+    _w4a8_mod.install_flux1_w4a8_unet_dispatch(NODE_CLASS_MAPPINGS)
+except Exception as e:
+    logger.exception("[HSWQ W4A8] install_flux1_w4a8_unet_dispatch: %s", e)
+
+# Qwen Image hybrid ConvRot W4A8 packs: separate package (own dtype label, own
+# module tags). Kept outermost over INT8/NVFP4/Flux1 so the Qwen W4A8 pack is
+# claimed by its own dispatch before the INT8 default-detection sees it.
+try:
+    import importlib as _importlib_qwen_w4a8
+    _qwen_w4a8_mod = _importlib_qwen_w4a8.import_module(
+        ".nodes.qwen image convrot w4a8", __name__
+    )
+    _qwen_w4a8_mod.install_qwen_w4a8_unet_dispatch(NODE_CLASS_MAPPINGS)
+except Exception as e:
+    logger.exception("[HSWQ W4A8/Qwen] install_qwen_w4a8_unet_dispatch: %s", e)
+
 # DisTorch2 variant of the HSWQ UNet Loader: the whole UNet can be held on CPU
 # (virtual VRAM, donor_device=cpu) when a run heavily exceeds VRAM.
 # Backend ported from ComfyUI-MultiGPU (pollockjj, GPL-3.0) - see distorch/distorch_2.py.
@@ -789,12 +826,10 @@ except (ImportError, ModuleNotFoundError) as e:
     logger.debug("HSWQ Torch Compile not registered: %s", e)
 
 try:
-    from .nodes.hswq_load_convrot_int8_controlnet import (
-        HSWQControlNetLoader,
-        HSWQLoadConvRotINT8ControlNet,
-    )
+    from .nodes.hswq_load_convrot_int8_controlnet import HSWQControlNetLoader
+    # One key only: the old alias "HSWL LoadConvRotINT8ControlNet" was registered
+    # to the same class with the same display name and produced a duplicate entry.
     NODE_CLASS_MAPPINGS["HSWQControlNetLoader"] = HSWQControlNetLoader
-    NODE_CLASS_MAPPINGS["HSWQLoadConvRotINT8ControlNet"] = HSWQLoadConvRotINT8ControlNet
     logger.info("Registered HSWQ ControlNet Loader (ConvRot INT8)")
 except (ImportError, ModuleNotFoundError) as e:
     logger.debug("HSWQ ControlNet Loader not registered: %s", e)
@@ -823,16 +858,55 @@ try:
     logger.info("Registered HSWQ Model Patch Loader (ConvRot INT8 / CPU offload)")
 except (ImportError, ModuleNotFoundError) as e:
     logger.debug("HSWQ Model Patch Loader not registered: %s", e)
+
+try:
+    from .nodes.hswq_load_clip_vision import HSWQLoadClipVision
+    NODE_CLASS_MAPPINGS["HSWQLoadClipVision"] = HSWQLoadClipVision
+    logger.info("Registered HSWQ Load CLIP Vision")
+except (ImportError, ModuleNotFoundError) as e:
+    logger.debug("HSWQ Load CLIP Vision not registered: %s", e)
+
+try:
+    from .nodes.hswq_load_ipadapter_model import HSWQLoadIPAdapterModel
+    NODE_CLASS_MAPPINGS["HSWQLoadIPAdapterModel"] = HSWQLoadIPAdapterModel
+    logger.info("Registered HSWQ Load IPAdapter Model")
+except (ImportError, ModuleNotFoundError) as e:
+    logger.debug("HSWQ Load IPAdapter Model not registered: %s", e)
+
+# Lets the IP-Adapter loader read a model from any folder: the frontend fills
+# the node's file dropdown from this route when the directory widget changes.
+try:
+    from .hswq.ipadapter_paths import register_ipadapter_list_route
+
+    if register_ipadapter_list_route():
+        logger.info("Registered HSWQ IP-Adapter directory listing route")
+except Exception as e:
+    logger.debug("HSWQ IP-Adapter directory listing route not registered: %s", e)
+# Lets the SAM3 loader read a model from any folder: the frontend fills
+# the node's file dropdown from this route when the directory widget changes.
+try:
+    from .hswq.sam3_paths import register_sam3_list_route
+
+    if register_sam3_list_route():
+        logger.info("Registered HSWQ SAM3 directory listing route")
+except Exception as e:
+    logger.debug("HSWQ SAM3 directory listing route not registered: %s", e)
+try:
+    from .nodes.hswq_moss_image_prompt_enhancer import HSWQMossImagePromptEnhancer
+    NODE_CLASS_MAPPINGS["HSWQMossImagePromptEnhancer"] = HSWQMossImagePromptEnhancer
+    logger.info("Registered HSWQ Moss-Image Prompt Enhancer (prompt expansion)")
+except (ImportError, ModuleNotFoundError) as e:
+    logger.debug("HSWQ Moss-Image Prompt Enhancer not registered: %s", e)
 NODE_DISPLAY_NAME_MAPPINGS = {k: getattr(v, "TITLE", k) for k, v in NODE_CLASS_MAPPINGS.items()}
 # Explicit overrides — TITLE alone is not enough for some ComfyUI graph headers / search menus.
 NODE_DISPLAY_NAME_MAPPINGS["HSWQCheckpointLoader"] = "HSWQ Checkpoint Loader"
 NODE_DISPLAY_NAME_MAPPINGS["HSWQControlNetLoader"] = "HSWQ ControlNet Loader (ConvRot INT8)"
-NODE_DISPLAY_NAME_MAPPINGS["HSWQLoadConvRotINT8ControlNet"] = "HSWQ ControlNet Loader (ConvRot INT8)"
 NODE_DISPLAY_NAME_MAPPINGS["HSWQSAM3Loader"] = "HSWQ SAM3 Loader (ConvRot INT8)"
 NODE_DISPLAY_NAME_MAPPINGS["HSWQLoadConvRotINT8SAM3"] = "HSWQ SAM3 Loader (ConvRot INT8)"
 NODE_DISPLAY_NAME_MAPPINGS["HSWQSAM3Detect"] = "HSWQ SAM3 Detect"
-NODE_DISPLAY_NAME_MAPPINGS["HSWQFP8E4M3UNetLoader"] = "HSWQ UNet Loader (Z Image / Krea2)"
-NODE_DISPLAY_NAME_MAPPINGS["HSWQUNetLoaderDisTorch2"] = "HSWQ UNet Loader (Z Image / Krea2) (DisTorch2)"
+NODE_DISPLAY_NAME_MAPPINGS["HSWQFP8E4M3UNetLoader"] = "HSWQ UNet Loader"
+NODE_DISPLAY_NAME_MAPPINGS["HSWQUNetLoaderDisTorch2"] = "HSWQ UNet Loader (DisTorch2)"
+NODE_DISPLAY_NAME_MAPPINGS["HSWQMossImagePromptEnhancer"] = "HSWQ Moss-Image Prompt Enhancer"
 WEB_DIRECTORY = "js"
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 logger.info("=" * (80 + len(" ComfyUI-nunchaku Initialization ")))

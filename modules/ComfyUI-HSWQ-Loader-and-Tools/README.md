@@ -1,4 +1,4 @@
-# ComfyUI-HSWQ-ConvRot-INT8/ConvRot-NVFP4-Loader-and-Tools
+# ComfyUI-HSWQ-ConvRot-INT8/ConvRot-W4A8/ConvRot-NVFP4-Loader-and-Tools
 
 <table align="center">
   <tr>
@@ -13,27 +13,35 @@
 
 ## Overview
 
-This custom node pack loads and runs **[Hybrid-Sensitivity-Weighted-Quantization (HSWQ)](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)** packs and related ComfyUI-compatible quantized SDXL / Z Image weights.
+This custom node pack loads and runs **[Hybrid-Sensitivity-Weighted-Quantization (HSWQ)](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)** packs and related ComfyUI-compatible quantized SDXL / SD1.5 / Z Image / Krea2 / Flux1 / Qwen Image / Moss-Image weights.
 
 **HSWQ** (the quantization method, scripts, and upstream docs) is an **original work by ussoewwin**, published separately under the **GNU Affero General Public License v3 (AGPL-3.0)** at [ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization). This ComfyUI loader pack is a related but distinct repository (see License below).
 
-HSWQ is a high-fidelity quantization line for diffusion UNets. Current public HSWQ work focuses on **ConvRot INT8** for **SDXL** (reverse hybrid), plus **ConvRot NVFP4** for **Z Image / ZIT** UNets and **ConvRot INT8** for **Krea2** UNets. **SDXL ConvRot NVFP4 development has been cancelled**: deterministic trajectory measurements showed that 4-bit precision fails to preserve latent trajectory fidelity on SDXL, so SDXL is supported strictly in **ConvRot INT8**. For SDXL ConvRot INT8 (reverse hybrid), the FP16 checkpoint is the only input; a per-layer **trajectory-impact** ranking packs the **K lowest-impact layers** as **FULL ConvRot INT8** while every other layer stays FP16 — not a keep-ratio percentage scheme.
+HSWQ is a high-fidelity quantization line for diffusion UNets. Current public HSWQ work focuses on **ConvRot INT8** for **SDXL** (reverse hybrid), plus **Hybrid ConvRot NVFP4** for **Z Image / ZIT** UNets, **ConvRot INT8** for **Krea2** UNets, **ConvRot INT8** for **Moss-Image** UNets (HSWQ v1.0), and the **Hybrid ConvRot W4A8** line for **Flux1** and **Qwen Image** UNets. For SDXL ConvRot INT8 (reverse hybrid), the FP16 checkpoint is the only input; a per-layer **trajectory-impact** ranking packs the **K lowest-impact layers** as **FULL ConvRot INT8** while every other layer stays FP16 — not a keep-ratio percentage scheme.
 
 | Path | Role in this repo |
 | :--- | :--- |
-| **HSWQ ConvRot INT8 (SDXL, reverse hybrid)** | ComfyUI `int8_tensorwise` packs (K lowest-impact layers → FULL ConvRot INT8, every other layer stays FP16; no embedded VAE — decode with a separate SDXL VAE); load via **HSWQ Checkpoint Loader** (`weight_dtype`: `int8_tensorwise` / INT8 auto-detect). Validated by the deterministic 25-seed latent-trajectory gate (cosine mean ≥ 0.95, 0/25 bifurcated). **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
-| **HSWQ ConvRot NVFP4 (Z Image / ZIT)** | ComfyUI `nvfp4` UNet packs (often Linear NVFP4 + INT8 protect; built by the reverse method — lowest-impact layers converted first); load via **HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader** (`weight_dtype`: `Z Image ConvRot NVFP4`, or `default` with NVFP4 auto-detect). Uses the bench-matched **Comfy parity** path (stock GEMM + online act rotate). Validated by the deterministic 20-seed latent-trajectory gate (cosine mean ≥ 0.95, 0/20 bifurcated). **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
-| **HSWQ ConvRot INT8 (Krea2)** | ComfyUI `int8_tensorwise` UNet packs (Krea2 packs carry `txtfusion.projector`); load via **HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader** (`weight_dtype`: `int8_tensorwise`, or `default` with INT8 auto-detect). HSWQ pipeline: structure blacklist protection (`first.` / `last.` / `mod.` / `norm` / `projector` / `txtfusion`) + 4-axis composite ranking; bias correction omitted (`1off`). Krea2 uses a stock-equivalent ConvRot INT8 load (no Z Image parity) and is the **only `weight_dtype` verified with the DisTorch2 loader**. **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
+| **HSWQ ConvRot INT8 (SDXL, reverse hybrid)** | ComfyUI `int8_tensorwise` packs (K lowest-impact layers → FULL ConvRot INT8, every other layer stays FP16; no embedded VAE — decode with a separate SDXL VAE); load via **HSWQ Checkpoint Loader** (`weight_dtype`: `SDXL ConvRot INT8`, or `default` with INT8 auto-detect). Validated by the deterministic 25-seed latent-trajectory gate (cosine mean ≥ 0.95, 0/25 bifurcated). **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
+| **HSWQ Hybrid ConvRot NVFP4 (Z Image / ZIT)** | ComfyUI `nvfp4` UNet packs (often Linear NVFP4 + INT8 protect; built by the reverse method — lowest-impact layers converted first); load via **HSWQ UNet Loader** (`weight_dtype`: `Z Image ConvRot NVFP4`, or `default` with NVFP4 auto-detect). Uses the bench-matched **Comfy parity** path (stock GEMM + online act rotate). Validated by the deterministic 25-seed latent-trajectory gate (cosine mean ≥ 0.95, 0/25 bifurcated). **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
+| **HSWQ ConvRot INT8 (Krea2)** | ComfyUI `int8_tensorwise` UNet packs (Krea2 packs carry `txtfusion.projector`); load via **HSWQ UNet Loader** (`weight_dtype`: `int8_tensorwise`, or `default` with INT8 auto-detect). HSWQ pipeline: structure blacklist protection (`first.` / `last.` / `mod.` / `norm` / `projector` / `txtfusion`) + 4-axis composite ranking; bias correction omitted (`1off`). Krea2 uses a stock-equivalent ConvRot INT8 load (no Z Image parity). **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
+| **HSWQ ConvRot INT8 (Moss-Image, HSWQ v1.0)** | ComfyUI `int8_tensorwise` UNet packs; load via **HSWQ UNet Loader** (`weight_dtype`: `int8_tensorwise`, or `default` with INT8 auto-detect) — no Moss-specific loader code, the stock INT8 load path handles them. HSWQ pipeline: no structure blacklist — every ConvRot-eligible DiT Linear is a candidate (185 on the reference checkpoint) — and the required `--keep_sensitive M` keeps the top M layers of the DualMonitor E[x²] × HistMSE composite ranking in their original dtype (`M` is a per-checkpoint search value; no sweep recorded upstream yet); bias correction applies (16 of the 185 layers carry bias). Upstream measured all-INT8 reference: ≈50% of the FP16 base, 25-seed trajectory gate cosine mean 0.97779 / min 0.92547, 0/25 bifurcated. **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
+| **HSWQ Hybrid ConvRot W4A8 (Flux1)** | ComfyUI packs built as `asym_w4a8_int8` layers plus `int8_tensorwise` protect layers; load via **HSWQ UNet Loader** (`weight_dtype`: `Flux1 ConvRot W4A8`, or `default` with W4A8 auto-detect). The packed 4-bit weights are never rewritten: the INT8 protect layers get a requantizing LoRA bake, and every W4A8 layer adds the LoRA delta as a factorised residual after the stock grouped-int8 GEMM. **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
+| **HSWQ Hybrid ConvRot W4A8 (Qwen Image)** | The same pack layout and residual mechanism as Flux1; load via **HSWQ UNet Loader** (`weight_dtype`: `QwenImage ConvRot W4A8`, or `default` with W4A8 auto-detect). Qwen Image packs carry no Conv2d and keep the shape-critical embedder weights out of the pack, so the loader validates only `img_in.weight`. Verified with the DisTorch2 loader (legacy `ModelPatcher`, partial load). **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** |
+| **Krea2 ConvRot NVFP4** | HSWQ-specific Krea2 ConvRot NVFP4 development / support **has ended**. The `Krea2 ConvRot NVFP4` load option and the Krea2 NVFP4 loading / forward runtime code have been removed from this pack; Krea2 continues with **ConvRot INT8** (see the row above) |
 | **FP8 (E4M3)** | HSWQ **FP8 development has ended** (technical docs remain upstream). Loaders here may still accept existing FP8 weights where ComfyUI supports them |
-| **Z Image 8-bit** | HSWQ-specific Z Image INT8 development / publication **ended**. Prefer **native ConvRot INT8** for Z Image (typically SSIM > 0.99). HSWQ INT8 continues for **SDXL**. **Z Image ConvRot NVFP4** is supported via the UNet loader above |
+| **Z Image 8-bit** | HSWQ-specific Z Image INT8 development / publication **ended**. Prefer **native ConvRot INT8** for Z Image (typically SSIM > 0.99). HSWQ INT8 continues for **SDXL** / **SD1.5** / **Krea2** / **Moss-Image**. **Z Image Hybrid ConvRot NVFP4** is supported via the UNet loader above |
 
-Upstream HSWQ validation (reference): quality is gated by the **deterministic latent-trajectory comparison** (per-step cosine + bifurcation; legacy decoded SSIM scores were masked by VAE decoding and are no longer used) — **SDXL ConvRot INT8 (reverse hybrid): cosine mean ≥ 0.95 (25 seeds)**, **Krea2 ConvRot INT8: cosine mean ≥ 0.98 (25 seeds)**, **Z Image Hybrid ConvRot NVFP4: cosine mean 0.96–0.97 (20 seeds)** — with files about **29–40%** smaller than FP16 while keeping standard ComfyUI loader compatibility.
+Upstream HSWQ validation (reference): quality is gated by the **deterministic latent-trajectory comparison** (per-step cosine + bifurcation; legacy decoded SSIM scores were masked by VAE decoding and are no longer used) — **SDXL ConvRot INT8 (reverse hybrid): cosine mean ≥ 0.95 (25 seeds)**, **Krea2 ConvRot INT8: cosine mean ≥ 0.95 (25 seeds)**, **Z Image Hybrid ConvRot NVFP4: cosine mean ≥ 0.95 (25 seeds)**, **Flux1 Hybrid ConvRot W4A8: the INT8 base must reach cosine mean ≥ 0.96 (25 seeds) before W4A8 conversion, and the pack is validated on the same fixed 25-seed trajectory**, **Qwen Image Hybrid ConvRot W4A8: cosine mean ≥ 0.95 (25 seeds), not below the same checkpoint's INT8 base** — with packs about **30%** smaller (SDXL checkpoints) to about **60–65%** smaller (Z Image / Qwen Image UNets) than FP16 while keeping standard ComfyUI loader compatibility.
 
 **Quantization scripts, How-to docs, and benchmarks:** [ussoewwin/Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)
 
 **Published HSWQ SDXL models (ConvRot INT8):** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-SDXL-ConvRot-INT8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-SDXL-ConvRot-INT8)
 
-**Published HSWQ Z Image / ZIT models (ConvRot NVFP4):** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4)
+**Published HSWQ Z Image / ZIT models (Hybrid ConvRot NVFP4):** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Z-Image-Hybrid-ConvRot-NVFP4)
+
+**Published HSWQ Krea2 models (ConvRot INT8):** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Krea2-ConvRot-INT8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Krea2-ConvRot-INT8)
+
+**Published HSWQ Qwen Image models (Hybrid ConvRot W4A8):** [Hugging Face — Hybrid-Sensitivity-Weighted-Quantization-Qwen-Image-Hybrid-ConvRot-W4A8](https://huggingface.co/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization-Qwen-Image-Hybrid-ConvRot-W4A8)
 
 <p align="center">
 <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/main/logo.png" width="400">
@@ -42,7 +50,7 @@ Upstream HSWQ validation (reference): quality is gated by the **deterministic la
 ## Universal Workflow Requirement: VRAM Purge (All HSWQ Models & Nodes)
 
 > [!IMPORTANT]
-> **Mandatory for all HSWQ workflows (ConvRot INT8 / ConvRot NVFP4)**:
+> **Mandatory for all HSWQ workflows (ConvRot INT8 / Hybrid ConvRot NVFP4)**:
 > In any workflow using HSWQ models or nodes (SDXL checkpoints, UNet loaders, ControlNet, Model Patches, etc.), **always place General Purge VRAM V2 from [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) at the very end of your workflow and enable its `HSWQ` toggle**.
 >
 > If your workflow uses the **Model Patch Loader** (e.g. HSWQ Model Patch Loader for ControlNet / feature projectors), you **must also turn ON `clear_model_patches` (Model Patch purge)** on the General Purge VRAM V2 node.
@@ -117,35 +125,40 @@ Both **SDXL ConvRot INT8** and **SD1.5 ConvRot INT8** are **supported only for m
 - **INT8 + LoRA**: For INT8 LoRA bake / Status logging details, see `md/HSWQ_INT8_AND_LORA_TECHNICAL_GUIDE.md`
 - **VRAM Purge (Universal HSWQ Requirement)**: Always place **General Purge VRAM V2** from [ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager) at the end of the workflow and enable its **`HSWQ`** toggle.
 
-### HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader
+### HSWQ UNet Loader
 
-<img src="png/hswqunet.png?v=4" alt="HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader" width="400">
+<img src="png/hswqunet.png?v=4" alt="HSWQ UNet Loader" width="400">
 
-Standard ComfyUI UNet loader wrapper for diffusion models under `diffusion_models` (**Z Image / ZIT** and other UNet packs). Loads **MODEL** with FP8, INT8, and **ConvRot NVFP4** weight dtypes.
+Standard ComfyUI UNet loader wrapper for diffusion models under `diffusion_models` (**Z Image / ZIT**, **Flux1 Hybrid ConvRot W4A8 packs**, **Qwen Image Hybrid ConvRot W4A8 packs**, and other UNet packs). Loads **MODEL** with FP8, INT8, **Z Image / ZIT Hybrid ConvRot NVFP4**, **Flux1 Hybrid ConvRot W4A8**, and **Qwen Image Hybrid ConvRot W4A8** weight dtypes.
 
-**Z Image / ZIT ConvRot NVFP4** is **supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)**. Other third-party ConvRot NVFP4 UNet packs are out of scope.
+**Z Image / ZIT Hybrid ConvRot NVFP4** is **supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)**. Other third-party Hybrid ConvRot NVFP4 UNet packs are out of scope.
 
 - **General FP8 / INT8**: Same idea as the stock UNet loader (HSWQ FP8 E4M3, Scaled FP8, and native comfy_quant / `int8_tensorwise` when selected or auto-detected). Not limited to HSWQ-only weights for those modes.
-- **ConvRot NVFP4 (Z Image / ZIT)**: Select `weight_dtype` = **`Z Image ConvRot NVFP4`**, or leave **`default`** when the UNet safetensors has comfy_quant / HSWQ `nvfp4` markers. Routes to this extension’s UNet NVFP4 stack under `nodes/nvfp4/` with the **Comfy parity** path used by `hswq/benchmark` (stock MixedPrecision GEMM + online act rotate; ConvRot Linear LoRA bake kept). **Do not** expect a Tensor Core product path here — Z Image ConvRot NVFP4 runs on the **Comfy parity** path of this UNet loader. **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).**
-- **INT8 / NVFP4 auto-detect**: INT8-looking packs use the INT8 path; NVFP4-looking packs use the ConvRot NVFP4 path when `weight_dtype` is `default` (NVFP4 dispatch is installed after INT8 so mixed packs are not stolen by INT8-only detect).
+- **Moss-Image HSWQ ConvRot INT8 & general ConvRot INT8**: Moss-Image packs (`Moody-Moss-Mix_*_hswq_*_convrot_int8`) and other general ConvRot INT8 UNet packs load through this node with no Moss-specific code added — they carry the same comfy_quant / `int8_tensorwise` markers and run on the stock INT8 load path (`int8_tensorwise`, or **`default`** auto-detect).
+- **Hybrid ConvRot NVFP4 (Z Image / ZIT)**: Select `weight_dtype` = **`Z Image ConvRot NVFP4`**, or leave **`default`** when the UNet safetensors has comfy_quant / HSWQ `nvfp4` markers. Routes to this extension’s UNet NVFP4 stack under `nodes/nvfp4/` with the **Comfy parity** path used by `hswq/benchmark` (stock MixedPrecision GEMM + online act rotate; ConvRot Linear LoRA bake kept). **Do not** expect a Tensor Core product path here — Z Image Hybrid ConvRot NVFP4 runs on the **Comfy parity** path of this UNet loader. **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).**
+- **Flux1 Hybrid ConvRot W4A8**: Select `weight_dtype` = **`Flux1 ConvRot W4A8`**, or leave **`default`** for Flux1 Hybrid ConvRot W4A8 packs (`asym_w4a8_int8` layers + `int8_tensorwise` protect layers, e.g. `F1D_*_hswq_*_convrot_w4a8`). The packed 4-bit weights are never rewritten: the INT8 protect layers get a requantizing LoRA bake, and every W4A8 layer adds the LoRA delta as a **factorised residual after the stock GEMM**. The residual execution is logged as `EVIDENCE` lines (`terms_set`, `residual_layers`, `residual_hits`). **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).**
+- **Qwen Image Hybrid ConvRot W4A8**: Select `weight_dtype` = **`QwenImage ConvRot W4A8`**, or leave **`default`** — a Qwen Image pack is recognised by its `asym_w4a8_int8` markers. Same pack layout and residual mechanism as Flux1: two quantization tiers in one file (`asym_w4a8_int8` layers plus `int8_tensorwise` protect layers), the packed 4-bit weights are never rewritten, the INT8 protect layers get a requantizing LoRA bake, and every W4A8 layer adds the LoRA delta as a **factorised residual after the stock GEMM**. Qwen Image packs carry no Conv2d and keep the shape-critical embedder weights (`img_in` / `txt_in` / the time embedder) out of the pack, so the loader validates only `img_in.weight` (the key ComfyUI's Qwen Image detector reads to size `in_channels`) and stops with a clear error if a pack ever ships it packed. **Supported only for models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization).** The Qwen package (`nodes/qwen image convrot w4a8/`) is separate from the Flux1 package: own dtype label, own module tags, no shared state.
+- **INT8 / NVFP4 / W4A8 auto-detect**: INT8-looking packs use the INT8 path; NVFP4-looking packs use the Hybrid ConvRot NVFP4 path; W4A8 packs route to the Flux1 Hybrid ConvRot W4A8 path — all when `weight_dtype` is `default` (dispatch order: INT8 → NVFP4 → W4A8, so W4A8 packs are not stolen by INT8-only detect).
 
 This loader does **not** ship an in-node Triton accelerate toggle. INT8 Linear speed is left to **ComfyUI + `comfy_kitchen`** (`int8_linear`: cuda → triton → eager). This extension keeps INT8 **load compatibility** patches (Conv2d / LoRA / ControlLora / handoff) and the **NVFP4** UNet patches under `nodes/nvfp4/`.
 
-- **Z Image / ZIT ConvRot NVFP4 compatibility**: **Only** UNet packs quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)
+- **Z Image / ZIT Hybrid ConvRot NVFP4 compatibility**: **Only** UNet packs quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)
 
 - **VRAM purge (Universal HSWQ requirement)**: Same universal requirement as above — place **General Purge VRAM V2** ([ComfyUI-DistorchMemoryManager](https://github.com/ussoewwin/ComfyUI-DistorchMemoryManager)) at the end of the workflow with its **`HSWQ`** toggle turned on for all HSWQ runs.
 
-### HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader (DisTorch2)
+### HSWQ UNet Loader (DisTorch2)
 
-<img src="png/distorch.png" alt="HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader (DisTorch2)" width="400">
+<img src="png/distorch.png" alt="HSWQ UNet Loader (DisTorch2)" width="400">
 
 DisTorch2 variant of the loader above: the **whole UNet** can live outside VRAM (virtual VRAM + a donor device such as `cpu`), so packs larger than the GPU can still run. Backend ported from [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) (GPL-3.0) - see `distorch/distorch_2.py`.
 
-**Why this DisTorch2 node exists**: [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) already ships a DisTorch2 loader, but it has **no HSWQ ConvRot NVFP4 support**. This node exists so that the **large HSWQ packs** (e.g. Z Image Hybrid ConvRot NVFP4, Krea2 ConvRot INT8) can be run together with DisTorch offload.
+**Why this DisTorch2 node exists**: [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) already ships a DisTorch2 loader, but it has **no HSWQ Hybrid ConvRot NVFP4 support**. This node exists so that the **large HSWQ packs** (e.g. Z Image Hybrid ConvRot NVFP4, Krea2 ConvRot INT8) can be run together with DisTorch offload.
 
-**Current support: Krea2 ConvRot INT8 only.** Other `weight_dtype` choices are not verified with DisTorch2 yet.
+**Verified with DisTorch2: Krea2 ConvRot INT8 and Qwen Image Hybrid ConvRot W4A8.** Other `weight_dtype` choices are not verified with DisTorch2 yet.
 
-**Speed - this node is not unconditionally faster than the plain loader.** On a 16 GB-class GPU (e.g. RTX 5060 Ti 16GB), a **simple generation is faster with the plain HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader**. It is **only when the workload gets heavy** - **high resolution, many LoRAs, ControlNet and other complex combinations** - that this node is faster than the plain loader, because it loses less speed.
+**Qwen Image Hybrid ConvRot W4A8 under DisTorch2**: the node switches to the legacy `ModelPatcher` for this load, because DisTorch block placement and GPU-addressable offload are otherwise skipped by DynamicVRAM. A pack larger than the GPU therefore loads partially (part of the weights stay offloaded) while the LoRA residuals keep running through the same arm as the plain loader — the bake, the `terms_set` count and the per-layer `residual_layers` / `residual_hits` figures match the plain path.
+
+**Speed - this node is not unconditionally faster than the plain loader.** On a 16 GB-class GPU (e.g. RTX 5060 Ti 16GB), a **simple generation is faster with the plain HSWQ UNet Loader**. It is **only when the workload gets heavy** - **high resolution, many LoRAs, ControlNet and other complex combinations** - that this node is faster than the plain loader, because it loses less speed.
 
 **To get the best out of DisTorch, `virtual_vram_gb` should be **at least the size of the UNet** - for **Krea2 ConvRot INT8** that is **14 GB or more**. That in turn requires a large amount of system RAM: **64 GB minimum**.
 
@@ -155,6 +168,31 @@ DisTorch2 variant of the loader above: the **whole UNet** can live outside VRAM 
 | :--- | :--- |
 | **`OFF`** | Stock ComfyUI path under DynamicVRAM. The HSWQ patches (LoRA bake / parity / mp stack) are skipped, so offloaded weights sit in the DynamicVRAM host buffer (**shared VRAM**). **This is the faster mode for Krea2 ConvRot INT8.** |
 | **`ON`** | HSWQ path (HSWQ LoRA bake + legacy patcher, so DisTorch placement runs). This mode is intended for **Hybrid ConvRot NVFP4** support (e.g. Z Image), where HSWQ's own LoRA handling is required. Slower than `OFF` on Krea2 ConvRot INT8. |
+
+### HSWQ Load CLIP Vision
+
+<img src="png/loadclip.png" alt="HSWQ Load CLIP Vision" width="400">
+
+ComfyUI loader node for **CLIP Vision towers** (ViT-g/H, SigLIP, SigLIP2, ViT-L, DINOv2, DINOv3). Drop-in replacement for ComfyUI's built-in `Load CLIP Vision` (input `clip_name`, output `CLIP_VISION`).
+
+- **Float packs** (no `comfy_quant`): byte-identical to the stock node — same key-layout auto-detection, same preprocessing, same output (`last_hidden_state` / `image_embeds` / `penultimate_hidden_states` / `image_sizes` / `mm_projected`).
+- **ConvRot INT8 packs** (e.g. `CLIP-ViT-H-14_hswq_convrot_int8.safetensors`): ConvRot INT8 layers are swapped in-place for `mixed_precision_ops` `Linear` (`int8_tensorwise`, `convrot=True`) and their INT8 codes / `weight_scale` are loaded, so the tower runs a real INT8 GEMM via `comfy_kitchen` instead of dequantising to float. Only packs that declare `comfy_quant` with `format == int8_tensorwise` are accepted; other formats are rejected explicitly rather than silently running on codes-as-float.
+- **Inputs**: `clip_name` (safetensors / `.bin` from `models/clip_vision`)
+- **Outputs**: `CLIP_VISION` (standard, consumable by `CLIP Vision Encode`, IPAdapter, Style Model, PuLID, etc.)
+- **Category**: `loaders`
+
+### HSWQ Load IPAdapter Model
+
+<img src="png/ipadapter.png" alt="HSWQ Load IPAdapter Model" width="400">
+
+ComfyUI loader node for **IP-Adapter models** from any folder. Drop-in replacement for ComfyUI IPAdapter Plus's `IPAdapter Model Loader` (inputs `ipadapter_file` + `ipadapter_dir`, output `IPADAPTER`).
+
+- **Float packs** (no `comfy_quant`): byte-identical to the stock node - same key-layout auto-detection (`image_proj` / `ip_adapter`), same `plusv2` / `unnorm` filename flags, same output.
+- **ConvRot INT8 packs** (e.g. `ip-adapter_sd15_plus_hswq_convrot_int8.safetensors`): the INT8 codes stay INT8 - they are not dequantised. Each declared layer is installed as a `ConvRotInt8Linear` that holds the codes in an `int8_weight` buffer and the per-output-channel scale in a float32 `weight_scale` buffer, and its forward runs `comfy_kitchen.int8_linear(..., convrot=True)` so the Hadamard activation rotation happens inside the INT8 GEMM. Only packs that declare `comfy_quant` with `format == int8_tensorwise` and `convrot == true` are accepted; other formats are rejected explicitly rather than silently running on codes-as-float.
+- **Inputs**: `ipadapter_file` (safetensors / `.bin`; dropdown of the model files) + `ipadapter_dir` (required folder path; the model is loaded from this folder only - an empty folder is rejected, there is no fallback to another folder)
+- **Outputs**: `IPADAPTER` (standard, consumable by IPAdapter Plus' `IPAdapter` / `IPAdapter Advanced` / `IPAdapter Unified Loader`)
+- **Category**: `loaders`
+- **Runtime patch**: the IP-Adapter extension's `To_KV` and `IPAdapter` classes are replaced at runtime (no file of ComfyUI or of the extension is modified) so the graph evaluates the INT8 payload. Float packs take the stock path unchanged - the patched classes behave bit-identically to the originals when no ConvRot INT8 sidecar is present.
 
 ### HSWQ ControlNet Loader (ConvRot INT8)
 
@@ -197,8 +235,12 @@ Includes automatic hardware safety fallback for unaligned layers (such as `boxRP
 
 **HSWQ SAM3 Loader (ConvRot INT8)** — category `loaders`
 
-- **Input** `sam3_name`: ConvRot INT8 / standard SAM3 checkpoint (`.safetensors`), searched across `diffusion_models` / `sams` / `detection` / `checkpoints`
-- **Output** `model` (`MODEL`): standard ComfyUI model, compatible with HSWQ SAM3 Detect and stock SAM3 nodes
+<img src="png/sam3loader.png" alt="HSWQ SAM3 Loader (ConvRot INT8)" width="500">
+
+The loader takes the model file from the `sam3_name` dropdown and the folder to load it from in `sam3_dir`; the dropdown's options follow the folder typed into `sam3_dir`. The node returns the SAM3 `model` and the checkpoint's text encoder `clip`.
+
+- **Inputs** `sam3_name` (dropdown of the model files) + `sam3_dir` (required folder path; the model is loaded from this folder only - an empty folder is rejected, there is no fallback to another folder)
+- **Outputs** `model` (`MODEL`) + `clip` (`CLIP`): standard ComfyUI model, plus the text encoder that comes with the checkpoint - feed `clip` into **CLIPTextEncode** for text-conditioned detection
 - Detects `int8_tensorwise` comfy_quant metadata and auto-attaches `MixedPrecisionOps`, keeping Linear layers **true INT8 in VRAM**
 - Non-INT8 checkpoints load normally (no MixedPrecisionOps attached)
 
@@ -221,7 +263,7 @@ Includes automatic hardware safety fallback for unaligned layers (such as `boxRP
 #### Example workflow
 
 1. **HSWQ SAM3 Loader** → select `sam3.1_multiplex_convrot_int8.safetensors`
-2. **CheckpointLoaderSimple** (same checkpoint) → **CLIPTextEncode** (`"person"`) for text-conditioned detection
+2. **CLIPTextEncode** (`"person"`) using the loader's `clip` output for text-conditioned detection
 3. **HSWQ SAM3 Detect** → connect `model`, `image`, and `conditioning`
 4. **MaskPreview+** → visualize the `masks` output
 
@@ -391,7 +433,7 @@ The feature is deliberately narrow and safe:
 
 <img src="png/torchcompile.png?v=2" alt="HSWQ Torch Compile" width="400">
 
-ComfyUI node that wraps a loaded **MODEL** with PyTorch `torch.compile` for HSWQ diffusion paths (SDXL ConvRot INT8, Z Image / ZIT ConvRot NVFP4, and related USDU / Distorch workflows).
+ComfyUI node that wraps a loaded **MODEL** with PyTorch `torch.compile` for HSWQ diffusion paths (SDXL ConvRot INT8, Z Image / ZIT Hybrid ConvRot NVFP4, and related USDU / Distorch workflows).
 
 **Provenance:** This node was developed based on **[ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes)** `TorchCompileModelAdvanced` (kijai), with original improvements and features added for HSWQ / USDU / Distorch / Windows inductor hardening. At runtime it calls ComfyUI core `comfy_api.torch_helpers.set_torch_compile_wrapper` and does **not** import the KJNodes package; that does **not** remove the copyright / GPL obligation to the KJNodes original.
 
@@ -414,10 +456,31 @@ On Windows, other extensions (for example SeedVR2) may raise inductor `compile_t
 - **Inputs**: `model` (MODEL), `backend`, `fullgraph`, `mode`, `dynamic`, `compile_transformer_blocks_only`, `dynamo_cache_size_limit`, `force_parameter_static_shapes`, `patch_distorch_weight_cast`, `debug_compile_keys`; optional `disable_dynamic_vram`
 - **Outputs**: MODEL (compiled clone)
 - **Category**: `HSWQ/torchcompile`
-- **Placement**: After **HSWQ Checkpoint Loader** or **HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader** (and any LoRA), before the sampler / **HSWQ Ultimate SD Upscale**
+- **Placement**: After **HSWQ Checkpoint Loader** or **HSWQ UNet Loader** (and any LoRA), before the sampler / **HSWQ Ultimate SD Upscale**
 - **Avoid `cudagraphs` with multi-tile USDU**: Prefer inductor; CUDA graphs often fail on tiled / pool allocation paths
 - **KJNodes**: Base of the torch.compile UI / wrapper design (GPL-3.0). Installing KJNodes is **not** required to run this node; attribution and GPL obligations still apply
 - **Details**: See `md/HSWQ_TORCH_COMPILE_AND_ZI_INT8_PEEL_GUIDE.md`
+
+### HSWQ Moss-Image Prompt Enhancer
+
+<img src="png/prompt_enhancer.png" alt="HSWQ Moss-Image Prompt Enhancer" width="600">
+
+#### Overview
+A specialized prompt expansion and text encoding node for Moss-Image models. Functions as an advanced drop-in replacement for standard `CLIP Text Encode (Prompt)`: it expands a short prompt or reference image into a rich, self-contained English description using either a Vision LLM (`vision_llm` from `models/clip`, e.g. Qwen3-VL) or the connected text encoder's own LLM (Qwen3.5-9B loaded with CLIPLoader type `moss_image`), then encodes that full caption into conditioning ready for Moss-Image sampling.
+
+#### Features
+- **Built-in 8,398-character Moss-Image Prompt Engineering Prompt**: Embeds the exact official Moss-Image prompt engineering instruction covering 8 visual facets (Subject, Action, Space, Setting, Framing, Light, Tone, Text verbatim preservation) and reference image rules.
+- **Vision-Language Model (VLM) Integration (`vision_llm`)**: Automatically populates a dropdown of models from `ComfyUI/models/clip`. The verified choices are the Thinking and Instruct ConvRot INT8 checkpoints published in the repository above. When selected with an optional input `image`, the Vision LLM reads and understands the visual contents of the image and authors a comprehensive description.
+- **Thinking and Instruct checkpoints both supported**: The closed `<think>` turn is tried first, which is what a Thinking checkpoint needs to answer immediately instead of looping in its reasoning. An Instruct checkpoint treats that turn as text and answers with nothing, so the node retries on a plain assistant turn and keeps whichever result is a real caption. Neither family has to be selected by hand — the same node handles both.
+- **Verified with the published checkpoints only**: The two checkpoints this behaviour was measured on are published in [`ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8`](https://huggingface.co/ussoewwin/qwen3_4b_8b_abliterated_fp16_convrot_int8) — `Qwen3_VL_4B_Thinking_abliterated_hswq_convrot_int8.safetensors` and `Huihui-Qwen3-VL-4B-Instruct-abliterated_hswq_convrot_int8.safetensors`. Other checkpoints in that repository (the text-only Qwen3 4B / 8B variants and the FP16 files) are not vision-language models and are not part of this node's verified set. **Image analysis requires a vision-language checkpoint**: when an `image` is supplied, only a VLM (`vision_llm`, or a vision-capable `clip`) can read it — a text-only checkpoint has nothing to look at, so leave `vision_llm` at `none` and send no image when the connected text encoder is text-only.
+- **MTP (Multi-Token Prediction) Speculative Decoding**: Supports MTP acceleration options (`auto`, `off`, `2`, `3`, `4`, `5`) for models with MTP modules.
+- **Dual Outputs**: Outputs both `conditioning` (ready for KSampler / Moss-Image DiT) and `expanded_caption` (STRING) for display and chaining with other nodes.
+
+#### Usage Notes
+- **Inputs**: `clip` (CLIP, Qwen3.5-9B loaded via CLIPLoader with `type="moss_image"`), `prompt` (STRING), `seed`, `temperature` (default 0.7), `top_k` (64), `top_p` (0.95), `min_p` (0.05), `repetition_penalty` (1.0), `max_length` (4096), `mtp` (`auto`), `vision_llm` (dropdown of `models/clip` or `none`); optional `image` (IMAGE)
+- **Outputs**: `conditioning` (CONDITIONING), `expanded_caption` (STRING)
+- **Category**: `conditioning/moss_image`
+- **Example workflow**: [`example_workflows/moss t2i.json`](example_workflows/moss%20t2i.json) wires this node into a complete Moss-Image text-to-image graph — its `expanded_caption` feeds `CLIPTextEncode`, and its `conditioning` goes straight to `HSWQ Sampler`.
 
 ## Changelog
 
@@ -449,7 +512,7 @@ This project is licensed under the **GNU General Public License, Version 3**.
 * **HSWQ Ultimate SD Upscale** (`usdu_bundle/`, `nodes/nunchaku_usdu.py`, related USDU patches) was developed based on [ComfyUI_UltimateSDUpscale](https://github.com/ssitu/ComfyUI_UltimateSDUpscale) (ssitu, GPL-3.0), with original improvements and features added. Copyright in the ssitu original is retained; original work in this repository is © ussoewwin
 * **HSWQ Torch Compile** (`nodes/hswq_torch_compile.py`) was developed based on ComfyUI-KJNodes torch.compile nodes ([ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes), GPL-3.0), with original improvements and features added. Copyright in the KJNodes original is retained; original work in this repository is © ussoewwin. That KJ provenance does **not** apply to the HSWQ quantization method itself
 * **HSWQ Batched Detailer (SEGS)** (`nodes/hswq_batched_detailer.py`, `nodes/batched_detailer_lib/`) was developed based on [ComfyUI-Impact-Pack](https://github.com/ltdrdata/ComfyUI-Impact-Pack) Detailer (SEGS) (ltdrdata, GPL-3.0), with original improvements and features added **especially to maintain HSWQ compatibility**. Copyright in the Impact Pack original is retained; original work in this repository is © ussoewwin. Installing Impact Pack is **not** required at runtime for this node
-* **HSWQ ConvRot INT8/ConvRot NVFP4 UNet Loader (DisTorch2)** (`distorch/distorch_2.py`, `nodes/hswq_unet_distorch2.py`) was developed based on [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) (pollockjj, GPL-3.0), with original improvements and features added. Copyright in the ComfyUI-MultiGPU original is retained; original work in this repository is © ussoewwin. The ported files are modified copies of the upstream code (GPL-3.0 section 5a notice)
+* **HSWQ UNet Loader (DisTorch2)** (`distorch/distorch_2.py`, `nodes/hswq_unet_distorch2.py`) was developed based on [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) (pollockjj, GPL-3.0), with original improvements and features added. Copyright in the ComfyUI-MultiGPU original is retained; original work in this repository is © ussoewwin. The ported files are modified copies of the upstream code (GPL-3.0 section 5a notice)
 * You are free to **use, modify, and distribute** this software under GPL-3.0 terms.
 * When you distribute this software or a modified version, you **must**:
   * Keep the copyright and license notices (including third-party / derived-work notices such as ssitu UltimateSDUpscale, KJNodes, Impact Pack, and ComfyUI-MultiGPU)
