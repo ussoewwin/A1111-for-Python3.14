@@ -7,6 +7,8 @@ A web interface for Stable Diffusion, implemented using the Gradio library.
 
 **This repository is Python 3.14–only** (`ussoewwin/A1111-for-Python3.14`). Default first-install CUDA stack: `torch==2.15.0+cu134` + `torchvision==0.29.2+cu134`, Flash-Attention 2 **2.8.4** on Windows and Linux, plus the CPython 3.14 `shared.sd_model` LOAD_ATTR fix.
 
+PyTorch `2.16.0+cu135` is also supported as of v3.1.2: startup restores the `torch.jit` symbols removed from the public namespace in torch 2.16 (`modules/transformers_compat.py`, no-op on 2.15 and earlier). The default pinned stack above stays `torch==2.15.0+cu134`.
+
 For detailed technical explanation, see [v3.0.0 Release Notes](https://github.com/ussoewwin/A1111-for-Python3.14/releases/tag/v3.0.0)
 
 ## 🎉 MAJOR UPDATE: v2.0 - Pony and Illustrious (IL) SDXL Full Support Added!
@@ -27,7 +29,8 @@ For years, SDXL derivative models (Pony Diffusion, WAI Illustrious, etc.) were u
 ### Built-in Extensions
 
 The following popular extensions are built-in and ready to use out of the box:
-- **ControlNet** (v1.1.455) — integrated at startup with automatic path migration
+- **ControlNet** (v1.1.455) — integrated at startup with automatic path migration; the model list is rescanned when the UI is built (v3.1.1)
+- **ControlNet EVA02 CLIP** — `extensions-builtin/sd-webui-controlnet-evaclip` registers the `EVA02-CLIP-L-14-336` preprocessor used by PuLID IP-Adapter (v3.1.0)
 - **ADetailer** (v1.01.0) — face and person detailer with 7 models
 - **FreeU** — effortless detail enhancement
 - **WD14 Tagger** — automatic prompt generation from images
@@ -56,21 +59,24 @@ Direct Flash-Attention 2 support with staged fallback:
 Windows: prebuilt HF wheel (`2.8.4+cu134torch2.15.0cxx11abiTRUE` cp314), picked by GPU compute capability — `blackwell` for sm_100/120/121, `legacy` for sm_80/89/90. Linux: prebuilt HF wheel (`2.8.4+cu134torch2.15.0cxx11abitrue` cp314), same blackwell / legacy split as Windows. No compiler or CUDA toolkit is needed at install time. macOS skips FA2 (MPS limitation).
 
 
-### ConvRot INT8 Checkpoints (SD1.5 and SDXL) (v3.0.1+, runtime INT8 in v3.0.6)
+### ConvRot INT8 Checkpoints (SD1.5, SDXL, ControlNet, IP-Adapter) (v3.0.1+, runtime INT8 in v3.0.6, ControlNet in v3.0.9, IP-Adapter in v3.1.0)
 
-Load SD1.5 and SDXL checkpoints quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) **ConvRot INT8** directly in A1111. The quantized weights stay resident as int8 and the forward pass runs a true W8A8 ConvRot GEMM, fully isolated from all other model formats.
+Load SD1.5 and SDXL checkpoints quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization) **ConvRot INT8** directly in A1111. The quantized weights stay resident as int8 and the forward pass runs a true W8A8 ConvRot GEMM, fully isolated from all other model formats. The same runtime INT8 path covers ConvRot INT8 ControlNet and IP-Adapter packs (v3.0.9 / v3.1.0).
 
 - **Runtime INT8 (v3.0.6)** - the weight stays int8 in VRAM for the whole session and the Conv2d / Linear forward runs a real low-precision GEMM: `comfy_kitchen.int8_linear` for Linear layers, and for Conv2d a rotated activation, im2col view, rowwise int8 quantization, `torch._int_mm` against the pre-rotated int8 weight, and a dequantization epilogue. Measured: SD1.5 holds **859.1 MB** of int8 weights against **1719.0 MB** for the fp16 equivalent (2.0x), and SDXL holds **2221.8 MB**. The earlier behavior (dequantize every int8 weight back to fp16 at load time) restored the full fp16 footprint and saved no VRAM; it has been replaced.
 - **SD1.5 and SDXL** - SD1.5 (`modules/sd15_int8_convrot.py`) covers the UNet. SDXL (`modules/sdxl_int8_convrot.py`) covers the UNet **and** the quantized text encoders (CLIP-L and CLIP-G), across `nn.Linear`, `nn.Embedding` and the CLIP-G `out_proj` fused inside `nn.MultiheadAttention`.
 - **LoRA keeps working** - the quantized modules keep their original `torch.nn.Conv2d` / `torch.nn.Linear` classes (the `weight` parameter is replaced in place and an instance-level `forward` is bound), so the LoRA extension's exact-type checks pass and `half()` / `cuda()` leave the int8 payload intact. LoRA deltas are read from the extension's loaded networks (read-only) and baked into the int8 weights through `calc_updown`.
 - **ConvRot INT8** (`int8_tensorwise` + `convrot:true`) - plain / ConvRot Linear / ConvRot Conv2d scale layouts. For reverse-hybrid packs the FP16 checkpoint is the only input; per-layer trajectory-impact ranking packs the lowest-impact layers as FULL ConvRot INT8 while every other layer stays FP16.
 - **Broken layers are handled explicitly** - a layer whose int8 payload carries no information (all-zero weight with a NaN weight scale; measured on CLIP-L layer 11 in published SDXL packs) is left on the float path with an explicit warning instead of propagating NaN through the text encoder.
+- **ControlNet ConvRot INT8 (v3.0.9)** - `modules/controlnet_int8_convrot.py` installs the runtime INT8 Linear payload of ConvRot INT8 ControlNet packs before the float load and strips the `.weight_scale` / `.comfy_quant` sidecar keys; quantized layers whose module is missing from the ControlNet graph are dequantised to float instead of being loaded raw. Measured on `control_v11f1e_sd15_tile_hswq_convrot_int8`: 53/53 Linear layers installed, all 13 outputs finite, worst cosine 0.999726 against the fp16 source.
+- **IP-Adapter ConvRot INT8 (v3.1.0)** - `modules/ipadapter_int8_convrot.py` installs the runtime INT8 Linear payload of ConvRot INT8 IP-Adapter / PuLID packs (`image_proj` + `ip_adapter`); the EVA02 CLIP preprocessor PuLID needs ships in `extensions-builtin/sd-webui-controlnet-evaclip`. Measured on `ip-adapter_pulid_sdxl_hswq_convrot_int8`: 173/173 Linear layers installed (33 `image_proj` + 140 `ip_adapter`), `cond_emb` / `uncond_emb` cosine 0.999993 / 0.999995 against the fp16 source.
+- **Checkpoint switching restores runtime INT8 layers (v3.1.2)** - HSWQ ConvRot INT8 packs keep different fp16-protected layers each, so switching checkpoints on the reused model object left layers that were runtime INT8 in the previous pack as int8 Parameters; `load_state_dict` then cast the float weight to int8 and zeroed it (the second generation after a switch produced NaN or a corrupted image). Switching between ConvRot INT8 packs (or to a non-INT8 checkpoint) now restores those layers to float, and the reloaded output equals a fresh load (maxdiff 0.0 measured on SD1.5 and SDXL pairs).
 - **SDXL ConvRot NVFP4 development is cancelled** (HSWQ loader [v3.6.1](https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/releases/tag/v3.6.1)): deterministic latent-trajectory measurements showed 4-bit precision fails to preserve trajectory fidelity on SDXL (final cosine mean below the 0.90 gate; legacy decoded SSIM was masking it). SDXL is supported strictly in ConvRot INT8 for any new quantization.
 - **NVFP4 loading has been removed from A1111 as well.** Non-`int8_tensorwise` layers (e.g. `format=nvfp4`) are detected and reported with an explicit error (`[SDXL INT8 ConvRot] ERROR: ... is format=nvfp4 ...`) and left untouched (no silent corruption; int8 layers in the same file still load normally). Previously published NVFP4 / mixed-pack checkpoints therefore cannot be loaded; re-quantize them as ConvRot INT8 if needed.
 - Strict no-op for checkpoints without `.comfy_quant` keys - SD1.5 / SD2 / SD3 / fp16 / fp8 are completely unaffected. The SD1.5 and SDXL gates are exclusive (`cond_stage_model.*` vs `conditioner.*`), so each checkpoint reaches exactly one code path.
 - Supported checkpoints: only models quantized with [Hybrid-Sensitivity-Weighted-Quantization](https://github.com/ussoewwin/Hybrid-Sensitivity-Weighted-Quantization)
 
-Technical details: [v3.0.6 Release Notes](https://github.com/ussoewwin/A1111-for-Python3.14/releases/tag/v3.0.6), [SD1.5 runtime INT8 report](https://github.com/ussoewwin/A1111-for-Python3.14/blob/main/md/A1111_SD15_CONVROT_INT8_RUNTIME.md), [SDXL runtime INT8 report](https://github.com/ussoewwin/A1111-for-Python3.14/blob/main/md/A1111_SDXL_CONVROT_INT8_RUNTIME.md), [SDXL NVFP4 cancellation](https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/releases/tag/v3.6.1)
+Technical details: [v3.0.6 Release Notes](https://github.com/ussoewwin/A1111-for-Python3.14/releases/tag/v3.0.6), [v3.0.9 Release Notes](https://github.com/ussoewwin/A1111-for-Python3.14/releases/tag/v3.0.9), [v3.1.0 Release Notes](https://github.com/ussoewwin/A1111-for-Python3.14/releases/tag/v3.1.0), [v3.1.2 Release Notes](https://github.com/ussoewwin/A1111-for-Python3.14/releases/tag/v3.1.2), [SD1.5 runtime INT8 report](https://github.com/ussoewwin/A1111-for-Python3.14/blob/main/md/A1111_SD15_CONVROT_INT8_RUNTIME.md), [SDXL runtime INT8 report](https://github.com/ussoewwin/A1111-for-Python3.14/blob/main/md/A1111_SDXL_CONVROT_INT8_RUNTIME.md), [SDXL NVFP4 cancellation](https://github.com/ussoewwin/ComfyUI-HSWQ-Loader-and-Tools/releases/tag/v3.6.1)
 
 ## Python Version Support
 
@@ -94,13 +100,13 @@ All platform-specific handling is performed automatically by `modules/launch_uti
 
 The following packages are installed automatically during initial setup (see `modules/launch_utils.py`):
 
-- **PyTorch** (suggested manual install): `2.15.0+cu134` with matching `torchvision==0.29.2+cu134` (override with `TORCH_COMMAND` / `TORCH_INDEX_URL` as needed; matches FA2 `cu134torch2.15.0`)
+- **PyTorch** (suggested manual install): `2.15.0+cu134` with matching `torchvision==0.29.2+cu134` (override with `TORCH_COMMAND` / `TORCH_INDEX_URL` as needed; matches FA2 `cu134torch2.15.0`; PyTorch `2.16.0+cu135` is also supported as of v3.1.2)
 - **Flash-Attention 2**:
   - Windows: `flash_attn` `2.8.4+cu134torch2.15.0cxx11abiTRUE` cp314 prebuilt wheel (HF), `blackwell` for compute capability major >= 10 (sm_100/120/121) and `legacy` otherwise (sm_80/89/90)
   - Linux: Flash-Attention 2 **2.8.4** prebuilt wheel from Hugging Face - `flash_attn-2.8.4+cu134torch2.15.0cxx11abitrue` cp314, `blackwell` / `legacy` variant picked from the GPU compute capability (same split as Windows)
   - macOS: skipped
 - **transformers**: >=5.6.2 (flattened CLIPTextModel compatibility; verified on 5.20.1)
-- **protobuf**: 7.34.1
+- **protobuf**: >=7.34.1
 - **scipy**: 1.16.1 (PyPI, all platforms)
 - **numpy**: 2.5.5 (PyPI, all platforms; numba / facexlib compatible)
 - **Gradio**: 3.41.2 (HF wheel with METADATA pins removed)
