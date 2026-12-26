@@ -116,6 +116,36 @@ def _hooked_import(name, *args, **kwargs):
     return mod
 
 
+def _apply_torch_jit_compat() -> None:
+    """Restore torch.jit.* symbols removed from the public torch.jit namespace
+    in torch 2.16 (they still live in torch.jit._script / _trace / _freeze /
+    _serialization). Call AFTER torch is fully imported, never inside the import
+    hook: writing attributes to torch.jit during torch/__init__ execution
+    re-enters the partially-built module and segfaults (measured on 2.16.0).
+    """
+    try:
+        import torch
+        import torch.jit as _tj
+
+        if not hasattr(_tj, "script"):
+            from torch.jit._script import script as _script_fn
+            _tj.script = _script_fn
+        if not hasattr(_tj, "trace"):
+            from torch.jit._trace import trace as _trace_fn, trace_module as _trace_module_fn
+            _tj.trace = _trace_fn
+            _tj.trace_module = _trace_module_fn
+        if not hasattr(_tj, "freeze"):
+            from torch.jit._freeze import freeze as _freeze_fn, optimize_for_inference as _ofi_fn
+            _tj.freeze = _freeze_fn
+            _tj.optimize_for_inference = _ofi_fn
+        if not hasattr(_tj, "save"):
+            from torch.jit._serialization import save as _save_fn, load as _load_fn
+            _tj.save = _save_fn
+            _tj.load = _load_fn
+    except Exception:
+        pass
+
+
 def apply():
     """Install the import hook. Must be called before any transformers import.
 
@@ -127,6 +157,8 @@ def apply():
 
     _original_import = builtins.__import__
     builtins.__import__ = _hooked_import
+
+    _apply_torch_jit_compat()
 
 # ---------------------------------------------------------------------------
 # transformers 5.6+ flattened CLIPTextModel: state_dict key normalization
