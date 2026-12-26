@@ -1,6 +1,17 @@
-# Release Notes (v1.01 to v3.1.1)
+# Release Notes (v1.01 to v3.1.2)
 
-This document contains release notes for versions v1.01 through v3.1.1. Through v2.3.5 the published surface was `ussoewwin/A1111-for-Python3.12`; from **v3.0.0** the fork continues as `ussoewwin/A1111-for-Python3.14`.
+This document contains release notes for versions v1.01 through v3.1.2. Through v2.3.5 the published surface was `ussoewwin/A1111-for-Python3.12`; from **v3.0.0** the fork continues as `ussoewwin/A1111-for-Python3.14`.
+
+---
+
+## v3.1.2
+
+### Fixed: PyTorch 2.16.0+cu135 Compatibility and Stale Runtime INT8 Layers on Checkpoint Switch
+
+- **Fixed**: **PyTorch 2.16.0+cu135 startup failed on `torch.jit.script`** - torch 2.16 removed `script`, `trace`, `trace_module`, `freeze`, `optimize_for_inference`, `save` and `load` from the public `torch.jit` namespace, so the `@torch.jit.script` decorators in libraries imported during startup (kornia and others) raised `AttributeError: module 'torch.jit' has no attribute 'script'`. `modules/transformers_compat.py` `_apply_torch_jit_compat()` now restores those symbols from `torch.jit._script` / `_trace` / `_freeze` / `_serialization` at the end of `apply()`, after torch is fully imported (`hasattr`-gated, no-op on 2.15 and earlier); setting them from inside the import hook re-entered the half-built torch module and segfaulted, which is why the call sits after the hook setup. Measured: `apply()` then `import kornia` / `timm` / `open_clip` succeeds, and `apply()` then `import webui` succeeds without a segfault.
+- **Fixed**: **the second generation after switching ConvRot INT8 checkpoints produced NaN or a corrupted image** - A1111 reuses the same model object when switching checkpoints, and HSWQ ConvRot INT8 packs keep different fp16-protected layers each (measured: 11 and 8 differing layers on two SD1.5 pairs, 22+ on SDXL pairs). A layer that was runtime INT8 in the previous checkpoint stayed an int8 Parameter with its forward shim when the next checkpoint keeps it float, and `load_state_dict` cast the float weight to int8 and zeroed it. `modules/sd15_int8_convrot.py` and `modules/sdxl_int8_convrot.py` now restore such layers to plain float Parameters (dropping the forward shim and `_hswq_*` attributes, plus the parent MHA shim on SDXL), and `modules/sd_models.py` restores leftover runtime INT8 layers when the next checkpoint is not a ConvRot INT8 pack. Measured: reloaded output equals a fresh load bit for bit (maxdiff 0.0) on both SD1.5 pairs, both SDXL pairs (UNet / CLIP-L / CLIP-G) and int8-to-float switches.
+- **Summary**: A1111 starts on PyTorch 2.16.0+cu135, and switching between ConvRot INT8 checkpoints (or to a float checkpoint) now produces the same output as a fresh load of the target checkpoint.
+- **Release Note**: [v3.1.2 Release](https://github.com/ussoewwin/A1111-for-Python3.14/releases/tag/v3.1.2)
 
 ---
 
